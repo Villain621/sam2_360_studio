@@ -1,0 +1,17 @@
+sam2_360_studio/
+├── main.py                      # 程序入口，初始化 PySide6 应用与全局深色主题
+├── requirements.txt             # Python 依赖清单
+├── config.py                    # 模型预设（HuggingFace / 本地权重）与默认参数
+├── core/
+│   ├── __init__.py
+│   ├── file_manager.py          # 自然排序扫描、时间戳无损备份、Unicode 路径安全读写
+│   ├── sam2_tracker.py          # SAM 2 Video Predictor 序列追踪核心（含临时 JPEG 流与双向传播）
+│   ├── image_processor.py       # 1px 极轻微抗锯齿白底合成 + 360° 全局统一居中裁剪算法
+│   └── worker.py                # QThread 异步批处理管线（隔离推理与 UI 主线程）
+└── ui/
+   ├── __init__.py
+   ├── styles.py                # 现代深色 QSS 样式
+   ├── prompt_canvas.py         # 首帧/关键帧交互式选点画布（左键前景、右键背景、支持自动中心点）
+   ├── compare_widget.py        # 处理前 vs 处理后 滑动卷帘（Split Slider）对照组件
+   ├── preview_360_widget.py    # 360° 鼠标拖拽旋转 + 滑块 + 自动播放检视组件
+   └── main_window.py           # 主窗口集成（路径、参数区、进度条、日志区、多标签功能区）

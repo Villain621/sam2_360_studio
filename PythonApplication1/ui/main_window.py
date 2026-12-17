@@ -1,0 +1,874 @@
+from datetime import datetime
+from pathlib import Path
+import sys
+from typing import Dict, List, Optional
+
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtGui import QPainter, QPen
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from config import KeyframePrompt, LOCAL_CFG_MAP, ProcessConfig, SAM2_HF_MODELS
+from core.file_manager import scan_image_sequence
+from core.sam2_tracker import SAM2SequenceTracker
+from core.worker import BatchProcessWorker
+from ui.compare_widget import CompareSliderWidget
+from ui.preview_360_widget import Preview360Widget
+from ui.prompt_canvas import PromptCanvasWidget
+from ui.settings_dialog import SettingsDialog
+from ui.styles import DARK_STYLESHEET, LIGHT_STYLESHEET
+
+
+class BusyIndicator(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._rotate)
+        self.setFixedSize(28, 28)
+        self.hide()
+
+    def set_running(self, running: bool) -> None:
+        self.setVisible(running)
+        if running:
+            self._timer.start()
+        else:
+            self._timer.stop()
+
+    def _rotate(self) -> None:
+        self._angle = (self._angle + 30) % 360
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.translate(self.rect().center())
+        painter.rotate(self._angle)
+        pen = QPen(self.palette().highlight().color(), 3)
+        pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(pen)
+        painter.drawArc(-9, -9, 18, 18, 0, 250 * 16)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("SAM 2 360° 产品序列智能去背与居中工作室")
+        self.resize(1340, 880)
+
+        self._image_paths: List[Path] = []
+        self._keyframe_prompts: Dict[int, KeyframePrompt] = {}
+        self._tracker = SAM2SequenceTracker()
+        self._worker: Optional[BatchProcessWorker] = None
+        self._settings = QSettings("SAM2 360 Studio", "SAM2 360 Studio")
+        self._applied_language = "zh-CN"
+        self._applied_theme = "dark"
+        self._committed_language = "zh-CN"
+        self._committed_theme = "dark"
+        self._committed_settings = {}
+        self.settings_dialog = SettingsDialog(self)
+        self._build_ui()
+        self._text_translations = {}
+        self._placeholder_translations = {}
+        self._title_translations = {}
+        self._combo_translations = {}
+        self.settings_dialog.general_layout.labelForField(
+            self.settings_dialog.language_combo
+        ).setText("界面语言:")
+        self.settings_dialog.general_layout.labelForField(
+            self.settings_dialog.theme_combo
+        ).setText("界面主题:")
+        self._restore_preferences()
+        self.settings_dialog.language_changed.connect(self._set_language)
+        self.settings_dialog.theme_changed.connect(self._set_theme)
+        self.settings_dialog.apply_requested.connect(self._apply_preferences)
+        self.settings_dialog.save_requested.connect(self._save_preferences)
+        self.settings_dialog.cancel_requested.connect(self._cancel_preferences)
+        self.settings_dialog.finished.connect(self._restore_committed_preferences)
+
+        self.settings_dialog.language_combo.setCurrentIndex(
+            max(0, self.settings_dialog.language_combo.findData(self._committed_language))
+        )
+        self.settings_dialog.theme_combo.setCurrentIndex(
+            max(0, self.settings_dialog.theme_combo.findData(self._committed_theme))
+        )
+        self._committed_settings = self._collect_settings_snapshot()
+
+    def show_settings(self) -> None:
+        self.settings_dialog.show()
+        self.settings_dialog.raise_()
+        self.settings_dialog.activateWindow()
+
+    def _collect_settings_snapshot(self) -> dict:
+        return {
+            "language": self._applied_language,
+            "theme": self._applied_theme,
+            "model_id": self.model_combo.currentData(),
+            "local_checkpoint": self.local_ckpt_edit.text().strip(),
+            "infer_max_size": self.infer_size_spin.value(),
+            "enable_bidirectional": self.bidir_cb.isChecked(),
+            "offload_video_to_cpu": self.offload_cb.isChecked(),
+            "enable_subtle_aa": self.aa_cb.isChecked(),
+            "aa_sigma": self.aa_sigma_spin.value(),
+            "keep_original_size": self.keep_orig_cb.isChecked(),
+            "target_width": self.target_w_spin.value(),
+            "target_height": self.target_h_spin.value(),
+            "margin_pct": self.margin_spin.value(),
+        }
+
+    def _apply_settings_snapshot(self, snapshot: dict) -> None:
+        model_idx = self.model_combo.findData(snapshot.get("model_id"))
+        if model_idx >= 0:
+            self.model_combo.blockSignals(True)
+            self.model_combo.setCurrentIndex(model_idx)
+            self.model_combo.blockSignals(False)
+        self.local_ckpt_edit.setText(str(snapshot.get("local_checkpoint", "")))
+        self.infer_size_spin.setValue(int(snapshot.get("infer_max_size", 1536)))
+        self.bidir_cb.setChecked(bool(snapshot.get("enable_bidirectional", True)))
+        self.offload_cb.setChecked(bool(snapshot.get("offload_video_to_cpu", True)))
+        self.aa_cb.setChecked(bool(snapshot.get("enable_subtle_aa", True)))
+        self.aa_sigma_spin.setValue(float(snapshot.get("aa_sigma", 0.55)))
+        self.keep_orig_cb.setChecked(bool(snapshot.get("keep_original_size", False)))
+        self.target_w_spin.setValue(int(snapshot.get("target_width", 1600)))
+        self.target_h_spin.setValue(int(snapshot.get("target_height", 1600)))
+        self.margin_spin.setValue(int(snapshot.get("margin_pct", 8)))
+
+    def _restore_preferences(self) -> None:
+        language = self._settings.value("language", "zh-CN")
+        theme = self._settings.value("theme", "dark")
+        self._applied_language = self._committed_language = language
+        self._applied_theme = self._committed_theme = theme
+        snapshot = {
+            "language": language,
+            "theme": theme,
+            "model_id": self._settings.value("model_id", self.model_combo.currentData()),
+            "local_checkpoint": self._settings.value("local_checkpoint", ""),
+            "infer_max_size": int(self._settings.value("infer_max_size", 1536)),
+            "enable_bidirectional": self._settings.value("enable_bidirectional", True, type=bool),
+            "offload_video_to_cpu": self._settings.value("offload_video_to_cpu", True, type=bool),
+            "enable_subtle_aa": self._settings.value("enable_subtle_aa", True, type=bool),
+            "aa_sigma": float(self._settings.value("aa_sigma", 0.55)),
+            "keep_original_size": self._settings.value("keep_original_size", False, type=bool),
+            "target_width": int(self._settings.value("target_width", 1600)),
+            "target_height": int(self._settings.value("target_height", 1600)),
+            "margin_pct": int(self._settings.value("margin_pct", 8)),
+        }
+        self._apply_settings_snapshot(snapshot)
+        self._committed_settings = snapshot
+        self._retranslate_ui(language)
+        self._set_theme(theme)
+
+    def _set_language(self, language: str) -> None:
+        self._apply_language(language)
+
+    def _set_theme(self, theme: str) -> None:
+        self._apply_theme(theme)
+
+    def _apply_language(self, language: str) -> None:
+        self._applied_language = language
+        self._retranslate_ui(language)
+        self.settings_dialog.set_language(language)
+        self.settings_dialog.apply_button.setText("Apply" if language == "en" else "应用")
+        self.settings_dialog.save_button.setText("Save" if language == "en" else "保存")
+        self.settings_dialog.cancel_button.setText("Cancel" if language == "en" else "取消")
+        self.compare_widget.set_language(language)
+        self.preview_360_widget.set_language(language)
+        if self._worker and self._worker.isRunning():
+            self.start_btn.setText("Cancel" if language == "en" else "中止")
+        else:
+            self.start_btn.setText(
+                "Start Batch Processing" if language == "en" else "开始批量处理"
+            )
+
+    def _apply_theme(self, theme: str) -> None:
+        self._applied_theme = theme
+        QApplication.instance().setStyleSheet(
+            LIGHT_STYLESHEET if theme == "light" else DARK_STYLESHEET
+        )
+        self.compare_widget.set_theme(theme)
+        self.preview_360_widget.set_theme(theme)
+
+    def _apply_preferences(self) -> None:
+        self._committed_language = self._applied_language
+        self._committed_theme = self._applied_theme
+        self._committed_settings = self._collect_settings_snapshot()
+        for key, value in self._committed_settings.items():
+            self._settings.setValue(key, value)
+
+    def _save_preferences(self) -> None:
+        self._apply_preferences()
+        self.settings_dialog.accept()
+
+    def _cancel_preferences(self) -> None:
+        self.settings_dialog.reject()
+
+    def _restore_committed_preferences(self, result: int) -> None:
+        if result == self.settings_dialog.DialogCode.Rejected:
+            self.settings_dialog.language_combo.blockSignals(True)
+            self.settings_dialog.language_combo.setCurrentIndex(
+                max(0, self.settings_dialog.language_combo.findData(self._committed_language))
+            )
+            self.settings_dialog.language_combo.blockSignals(False)
+            self.settings_dialog.theme_combo.blockSignals(True)
+            self.settings_dialog.theme_combo.setCurrentIndex(
+                max(0, self.settings_dialog.theme_combo.findData(self._committed_theme))
+            )
+            self.settings_dialog.theme_combo.blockSignals(False)
+            self._apply_settings_snapshot(self._committed_settings)
+            self._apply_language(self._committed_language)
+            self._apply_theme(self._committed_theme)
+
+    def _retranslate_ui(self, language: str) -> None:
+        translations = {
+            "设置": "Settings",
+            "常规": "General",
+            "SAM2 序列追踪模型": "SAM2 Sequence Tracking",
+            "边缘与全局 360° 裁剪": "Edges & Global 360° Crop",
+            "SAM 2 360° 产品序列智能去背与居中工作室": "SAM 2 360° Product Sequence Background Removal Studio",
+            "1. 序列目录（覆盖前自动无损备份）": "1. Sequence Folder (Automatic Backup Before Overwrite)",
+            "选择 360° 产品序列图片目录...": "Select the 360° product image sequence folder...",
+            "选择目录": "Browse",
+            "未加载序列（将自动创建 backup_original_时间戳 备份）": "No sequence loaded (a timestamped original backup will be created)",
+            "2. SAM 2 序列追踪模型": "2. SAM 2 Sequence Tracking Model",
+            "预设模型:": "Preset model:",
+            "留空时使用随程序打包的模型权重": "Leave blank to use the bundled model weights",
+            "浏览": "Browse",
+            "本地权重:": "Local weights:",
+            "推理长边上限:": "Maximum inference dimension:",
+            "启用正反向双向传播与融合（推荐标注 ≥2 个关键帧）": "Enable forward/backward propagation and fusion (2+ keyframes recommended)",
+            "开启显存卸载 (Offload to CPU, 推荐 8~12GB 显卡)": "Offload video to CPU (recommended for 8–12 GB GPUs)",
+            "3. 边缘与 360° 全局居中裁剪": "3. Edges & Global 360° Centered Crop",
+            "启用 1px 极轻微抗锯齿（保留锐利硬边缘）": "Enable subtle 1 px anti-aliasing (preserve sharp edges)",
+            "抗锯齿 Sigma:": "Anti-aliasing sigma:",
+            "ViTMatte 边缘精修：始终启用；优先使用程序目录下的 Vitmatte 权重": "ViTMatte edge refinement is always enabled; bundled weights are preferred",
+            "仅替换白底，保持原图尺寸不裁剪": "Replace the background only; keep original dimensions",
+            "目标尺寸:": "Target size:",
+            "全局四周留白:": "Global margin:",
+            "开始批量处理": "Start Batch Processing",
+            "中止": "Cancel",
+            "就绪": "Ready",
+            "运行日志": "Run Log",
+            "当前帧:": "Current frame:",
+            "跳至 180° 帧": "Jump to 180° Frame",
+            "跳至末帧": "Jump to Last Frame",
+            "框选模式 (Bounding Box)": "Box Mode (Bounding Box)",
+            "标点微调 (左前景 / 右背景)": "Point Refinement (Left: Foreground / Right: Background)",
+            "清除当前框": "Clear Current Box",
+            "撤销标点": "Undo Point",
+            "清空当前帧": "Clear Current Frame",
+            "清空全部帧": "Clear All Frames",
+            "已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）": "Keyframes: none (defaults to the center of frame 1)",
+            "1. 多关键帧 Box / 点标注": "1. Multi-keyframe Box / Point Annotation",
+            "2. 原图 vs 结果对照": "2. Before vs. After",
+            "3. 360° 旋转预览": "3. 360° Turntable Preview",
+            "界面语言:": "Language:",
+            "界面主题:": "Theme:",
+            "夜间模式": "Dark",
+            "白天模式": "Light",
+            "1. 序列目录（覆盖前自动无损备份）": "1. Sequence Folder (Automatic Backup Before Overwrite)",
+            "2. SAM 2 序列追踪模型": "2. SAM 2 Sequence Tracking Model",
+            "3. 边缘与 360° 全局居中裁剪": "3. Edges & Global 360° Centered Crop",
+            "推荐用法：先用【框选模式】框住整个产品，再切到【标点微调】在黑色进气口等暗部补点（绿点）；随后切到另一角度帧（如 180° 帧或末帧）同样标注，即可触发双向传播融合。": "Suggested: box the product, add foreground points on dark areas, then annotate another angle to enable bidirectional fusion.",
+            "已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）": "Keyframes: none (defaults to the center of frame 1)",
+        }
+        self.setWindowTitle(
+            translations["SAM 2 360° 产品序列智能去背与居中工作室"]
+            if language == "en"
+            else "SAM 2 360° 产品序列智能去背与居中工作室"
+        )
+        self.settings_dialog.setWindowTitle("Settings" if language == "en" else "设置")
+        self.settings_dialog.set_language(language)
+        tab_names = (
+            ["General", "SAM2 Sequence Tracking", "Edges & Global 360° Crop"]
+            if language == "en"
+            else ["常规", "SAM2 序列追踪模型", "边缘与全局 360° 裁剪"]
+        )
+        for index, name in enumerate(tab_names):
+            self.settings_dialog.tabs.setTabText(index, name)
+        main_tab_names = (
+            ["1. Multi-keyframe Box / Point Annotation", "2. Before vs. After", "3. 360° Turntable Preview"]
+            if language == "en"
+            else ["1. 多关键帧 Box / 点标注", "2. 原图 vs 结果对照", "3. 360° 旋转预览"]
+        )
+        for index, name in enumerate(main_tab_names):
+            self.tabs.setTabText(index, name)
+
+        for widget in self.findChildren(QWidget):
+            if not isinstance(widget, QLineEdit) and hasattr(widget, "text") and hasattr(widget, "setText"):
+                original = self._text_translations.get(widget)
+                if original is None:
+                    original = widget.text()
+                    self._text_translations[widget] = original
+                widget.setText(translations.get(original, original) if language == "en" else original)
+            if hasattr(widget, "placeholderText") and hasattr(widget, "setPlaceholderText"):
+                original = self._placeholder_translations.get(widget)
+                if original is None:
+                    original = widget.placeholderText()
+                    self._placeholder_translations[widget] = original
+                widget.setPlaceholderText(
+                    translations.get(original, original) if language == "en" else original
+                )
+            if isinstance(widget, QGroupBox):
+                original = self._title_translations.get(widget)
+                if original is None:
+                    original = widget.title()
+                    self._title_translations[widget] = original
+                widget.setTitle(translations.get(original, original) if language == "en" else original)
+            if isinstance(widget, QComboBox) and widget is self.model_combo:
+                originals = self._combo_translations.setdefault(
+                    widget, [widget.itemText(index) for index in range(widget.count())]
+                )
+                for index, original in enumerate(originals):
+                    if language == "en":
+                        translated = original.replace("最高精度, 推荐", "Highest accuracy, recommended").replace("均衡", "Balanced").replace("较快", "Faster").replace("极速/低显存", "Fastest/low VRAM")
+                    else:
+                        translated = original
+                    widget.setItemText(index, translated)
+        self.settings_dialog.language_combo.setItemText(0, "Chinese" if language == "en" else "中文")
+        self.settings_dialog.language_combo.setItemText(1, "English")
+        self.settings_dialog.theme_combo.setItemText(0, "Dark" if language == "en" else "夜间模式")
+        self.settings_dialog.theme_combo.setItemText(1, "Light" if language == "en" else "白天模式")
+        self.settings_dialog.general_layout.labelForField(self.settings_dialog.language_combo).setText(
+            "Language:" if language == "en" else "界面语言:"
+        )
+        self.settings_dialog.general_layout.labelForField(self.settings_dialog.theme_combo).setText(
+            "Theme:" if language == "en" else "界面主题:"
+        )
+        self.compare_widget.set_language(language)
+        self.preview_360_widget.set_language(language)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(14, 14, 14, 14)
+        root_layout.setSpacing(10)
+
+        header_layout = QHBoxLayout()
+        header_layout.addStretch(1)
+        self.settings_btn = QPushButton("设置")
+        self.settings_btn.clicked.connect(self.show_settings)
+        header_layout.addWidget(self.settings_btn)
+        root_layout.addLayout(header_layout)
+
+        splitter = QSplitter(Qt.Horizontal)
+        root_layout.addWidget(splitter, 1)
+
+        # ================= 左侧控制面板 =================
+        left_panel = QWidget()
+        left_panel.setMinimumWidth(375)
+        left_panel.setMaximumWidth(455)
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 8, 0)
+
+        # 1. 目录与文件管理区
+        dir_group = QGroupBox("1. 序列目录（覆盖前自动无损备份）")
+        dir_layout = QVBoxLayout(dir_group)
+
+        path_row = QHBoxLayout()
+        self.input_dir_edit = QLineEdit()
+        self.input_dir_edit.setPlaceholderText("选择 360° 产品序列图片目录...")
+        self.browse_btn = QPushButton("选择目录")
+        self.browse_btn.clicked.connect(self._choose_input_dir)
+        path_row.addWidget(self.input_dir_edit, 1)
+        path_row.addWidget(self.browse_btn)
+        dir_layout.addLayout(path_row)
+
+        self.seq_info_label = QLabel("未加载序列（将自动创建 backup_original_时间戳 备份）")
+        self.seq_info_label.setStyleSheet("color: #8f9bb3; font-size: 12px;")
+        dir_layout.addWidget(self.seq_info_label)
+        left_layout.addWidget(dir_group)
+
+        # 2. SAM 2 模型设置区
+        model_group = QGroupBox("2. SAM 2 序列追踪模型")
+        model_form = QFormLayout(model_group)
+
+        self.model_combo = QComboBox()
+        for label, hf_id in SAM2_HF_MODELS.items():
+            self.model_combo.addItem(label, hf_id)
+        model_form.addRow("预设模型:", self.model_combo)
+        self.model_combo.currentIndexChanged.connect(self._on_model_changed)
+
+        ckpt_row = QHBoxLayout()
+        self.local_ckpt_edit = QLineEdit()
+        self.local_ckpt_edit.setPlaceholderText("留空时使用随程序打包的模型权重")
+        ckpt_btn = QPushButton("浏览")
+        ckpt_btn.clicked.connect(self._choose_local_ckpt)
+        ckpt_row.addWidget(self.local_ckpt_edit, 1)
+        ckpt_row.addWidget(ckpt_btn)
+        model_form.addRow("本地权重:", ckpt_row)
+
+        self.infer_size_spin = QSpinBox()
+        self.infer_size_spin.setRange(512, 4096)
+        self.infer_size_spin.setSingleStep(128)
+        self.infer_size_spin.setValue(1536)
+        self.infer_size_spin.setSuffix(" px")
+        model_form.addRow("推理长边上限:", self.infer_size_spin)
+
+        self.bidir_cb = QCheckBox("启用正反向双向传播与融合（推荐标注 ≥2 个关键帧）")
+        self.bidir_cb.setChecked(True)
+        model_form.addRow(self.bidir_cb)
+
+        self.offload_cb = QCheckBox("开启显存卸载 (Offload to CPU, 推荐 8~12GB 显卡)")
+        self.offload_cb.setChecked(True)
+        model_form.addRow(self.offload_cb)
+        self.settings_dialog.model_layout.addWidget(model_group)
+
+        # 3. 边缘与全局裁剪参数区
+        proc_group = QGroupBox("3. 边缘与 360° 全局居中裁剪")
+        proc_form = QFormLayout(proc_group)
+
+        self.aa_cb = QCheckBox("启用 1px 极轻微抗锯齿（保留锐利硬边缘）")
+        self.aa_cb.setChecked(True)
+        proc_form.addRow(self.aa_cb)
+
+        self.aa_sigma_spin = QDoubleSpinBox()
+        self.aa_sigma_spin.setRange(0.30, 0.85)
+        self.aa_sigma_spin.setSingleStep(0.05)
+        self.aa_sigma_spin.setValue(0.55)
+        proc_form.addRow("抗锯齿 Sigma:", self.aa_sigma_spin)
+
+        self.vitmatte_info_label = QLabel(
+            "ViTMatte 边缘精修：始终启用；优先使用程序目录下的 Vitmatte 权重"
+        )
+        self.vitmatte_info_label.setWordWrap(True)
+        self.vitmatte_info_label.setStyleSheet("color: #8f9bb3; font-size: 12px;")
+        proc_form.addRow(self.vitmatte_info_label)
+
+        self.keep_orig_cb = QCheckBox("仅替换白底，保持原图尺寸不裁剪")
+        self.keep_orig_cb.setChecked(False)
+        self.keep_orig_cb.toggled.connect(self._toggle_crop_inputs)
+        proc_form.addRow(self.keep_orig_cb)
+
+        size_row = QHBoxLayout()
+        self.target_w_spin = QSpinBox()
+        self.target_w_spin.setRange(256, 8192)
+        self.target_w_spin.setSingleStep(100)
+        self.target_w_spin.setValue(1600)
+        self.target_h_spin = QSpinBox()
+        self.target_h_spin.setRange(256, 8192)
+        self.target_h_spin.setSingleStep(100)
+        self.target_h_spin.setValue(1600)
+        size_row.addWidget(self.target_w_spin)
+        size_row.addWidget(QLabel("×"))
+        size_row.addWidget(self.target_h_spin)
+        proc_form.addRow("目标尺寸:", size_row)
+
+        self.margin_spin = QSpinBox()
+        self.margin_spin.setRange(0, 40)
+        self.margin_spin.setValue(8)
+        self.margin_spin.setSuffix(" %")
+        proc_form.addRow("全局四周留白:", self.margin_spin)
+
+        self.settings_dialog.crop_layout.addWidget(proc_group)
+
+        # 4. 执行按钮与忙碌指示器
+        btn_row = QHBoxLayout()
+        self.start_btn = QPushButton("开始批量处理")
+        self.start_btn.setObjectName("primaryBtn")
+        self.start_btn.setProperty("zhIdleText", "开始批量处理")
+        self.start_btn.setProperty("enIdleText", "Start Batch Processing")
+        self.start_btn.setProperty("zhBusyText", "中止")
+        self.start_btn.setProperty("enBusyText", "Cancel")
+        self.start_btn.clicked.connect(self._on_process_button_clicked)
+        self.busy_indicator = BusyIndicator()
+        btn_row.addWidget(self.start_btn, 1)
+        btn_row.addWidget(self.busy_indicator, 0, Qt.AlignVCenter)
+        left_layout.addLayout(btn_row)
+
+        self.status_label = QLabel("就绪")
+        self.status_label.setStyleSheet("color: #9aa4b4;")
+        left_layout.addWidget(self.status_label)
+
+        # 5. 操作日志区
+        log_group = QGroupBox("运行日志")
+        log_layout = QVBoxLayout(log_group)
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumBlockCount(1000)
+        log_layout.addWidget(self.log_box)
+        left_layout.addWidget(log_group, 1)
+
+        splitter.addWidget(left_panel)
+
+        # ================= 右侧可视化工作区 =================
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("previewTabs")
+        self.tabs.setDocumentMode(True)
+
+        # Tab 1: 多关键帧 SAM 2 提示标注区（Box + Points）
+        prompt_tab = QWidget()
+        pt_layout = QVBoxLayout(prompt_tab)
+
+        # 帧选择栏
+        frame_bar = QHBoxLayout()
+        frame_bar.addWidget(QLabel("当前帧:"))
+        self.keyframe_combo = QComboBox()
+        self.keyframe_combo.currentIndexChanged.connect(self._on_keyframe_changed)
+        frame_bar.addWidget(self.keyframe_combo, 1)
+
+        jump_mid_btn = QPushButton("跳至 180° 帧")
+        jump_mid_btn.setToolTip("快速跳转到序列中点帧添加第二个关键帧")
+        jump_mid_btn.clicked.connect(self._jump_to_opposite_frame)
+        jump_last_btn = QPushButton("跳至末帧")
+        jump_last_btn.clicked.connect(self._jump_to_last_frame)
+        frame_bar.addWidget(jump_mid_btn)
+        frame_bar.addWidget(jump_last_btn)
+        pt_layout.addLayout(frame_bar)
+
+        # 交互模式与标注控制栏
+        tool_bar = QHBoxLayout()
+        self.mode_box_btn = QPushButton("框选模式 (Bounding Box)")
+        self.mode_box_btn.setCheckable(True)
+        self.mode_box_btn.setChecked(True)
+        self.mode_box_btn.setStyleSheet(
+            "QPushButton:checked { background-color: #2f74ff; border-color: #4c8bf5; color: #fff; font-weight: 600; }"
+        )
+
+        self.mode_point_btn = QPushButton("标点微调 (左前景 / 右背景)")
+        self.mode_point_btn.setCheckable(True)
+        self.mode_point_btn.setStyleSheet(
+            "QPushButton:checked { background-color: #16a34a; border-color: #22c55e; color: #fff; font-weight: 600; }"
+        )
+
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_group.addButton(self.mode_box_btn)
+        self.mode_group.addButton(self.mode_point_btn)
+        self.mode_box_btn.clicked.connect(lambda: self._switch_prompt_mode(PromptCanvasWidget.MODE_BOX))
+        self.mode_point_btn.clicked.connect(lambda: self._switch_prompt_mode(PromptCanvasWidget.MODE_POINT))
+
+        tool_bar.addWidget(self.mode_box_btn)
+        tool_bar.addWidget(self.mode_point_btn)
+        tool_bar.addStretch(1)
+
+        clear_box_btn = QPushButton("清除当前框")
+        clear_box_btn.clicked.connect(self._on_clear_box)
+        undo_pt_btn = QPushButton("撤销标点")
+        undo_pt_btn.clicked.connect(self._on_undo_point)
+        clear_cur_btn = QPushButton("清空当前帧")
+        clear_cur_btn.clicked.connect(self._on_clear_current_frame)
+        clear_all_btn = QPushButton("清空全部帧")
+        clear_all_btn.clicked.connect(self._on_clear_all_frames)
+
+        tool_bar.addWidget(clear_box_btn)
+        tool_bar.addWidget(undo_pt_btn)
+        tool_bar.addWidget(clear_cur_btn)
+        tool_bar.addWidget(clear_all_btn)
+        pt_layout.addLayout(tool_bar)
+
+        self.prompt_canvas = PromptCanvasWidget()
+        self.prompt_canvas.prompts_changed.connect(self._on_prompts_changed)
+        pt_layout.addWidget(self.prompt_canvas, 1)
+
+        self.prompt_hint_label = QLabel(
+            "推荐用法：先用【框选模式】框住整个产品，再切到【标点微调】在黑色进气口等暗部补点（绿点）；"
+            "随后切到另一角度帧（如 180° 帧或末帧）同样标注，即可触发双向传播融合。"
+        )
+        self.prompt_hint_label.setWordWrap(True)
+        self.prompt_hint_label.setStyleSheet("color: #8f9bb3; font-size: 12px;")
+        pt_layout.addWidget(self.prompt_hint_label)
+
+        self.annotated_summary_label = QLabel("已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）")
+        self.annotated_summary_label.setStyleSheet("color: #38bdf8; font-weight: 600;")
+        pt_layout.addWidget(self.annotated_summary_label)
+
+        self.tabs.addTab(prompt_tab, "1. 多关键帧 Box / 点标注")
+
+        # Tab 2: 原图 vs 结果滑动对比
+        self.compare_widget = CompareSliderWidget()
+        self.tabs.addTab(self.compare_widget, "2. 原图 vs 结果对照")
+
+        # Tab 3: 360° 序列快速预览
+        self.preview_360_widget = Preview360Widget()
+        self.tabs.addTab(self.preview_360_widget, "3. 360° 旋转预览")
+
+        splitter.addWidget(self.tabs)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+
+    def _append_log(self, msg: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.log_box.appendPlainText(f"[{ts}] {msg}")
+
+    def _toggle_crop_inputs(self, keep_orig: bool) -> None:
+        enabled = not keep_orig
+        self.target_w_spin.setEnabled(enabled)
+        self.target_h_spin.setEnabled(enabled)
+        self.margin_spin.setEnabled(enabled)
+
+    def _switch_prompt_mode(self, mode: str) -> None:
+        self.prompt_canvas.set_mode(mode)
+
+    def _choose_input_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "选择 360° 产品图片序列目录")
+        if not folder:
+            return
+        self.input_dir_edit.setText(folder)
+        self._load_sequence_preview(folder)
+
+    def _choose_local_ckpt(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "选择本地 SAM 2.1 权重文件", "", "PyTorch Checkpoint (*.pt *.pth)"
+        )
+        if file_path:
+            self.local_ckpt_edit.setText(file_path)
+
+    def _on_model_changed(self, index: int) -> None:
+        selected_model = self.model_combo.itemData(index)
+        self._append_log(f"已选择 SAM 2 模型: {selected_model}")
+
+    def _format_frame_label(self, idx: int) -> str:
+        name = self._image_paths[idx].name
+        kp = self._keyframe_prompts.get(idx)
+        if kp is None or kp.is_empty():
+            return f"第 {idx + 1} 帧 - {name}"
+        tags = []
+        if kp.box is not None:
+            tags.append("框")
+        if kp.points:
+            tags.append(f"{len(kp.points)}点")
+        return f"★ 第 {idx + 1} 帧 - {name} [{'+'.join(tags)}]"
+
+    def _refresh_summary_label(self) -> None:
+        if not self._keyframe_prompts:
+            self.annotated_summary_label.setText(
+                "已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）"
+            )
+            return
+
+        parts = []
+        for f_idx in sorted(self._keyframe_prompts.keys()):
+            kp = self._keyframe_prompts[f_idx]
+            sub = []
+            if kp.box is not None:
+                sub.append("框")
+            if kp.points:
+                pos = sum(1 for l in kp.labels if l == 1)
+                neg = len(kp.labels) - pos
+                sub.append(f"绿{pos}/红{neg}")
+            parts.append(f"第 {f_idx + 1} 帧({'+'.join(sub)})")
+
+        tip = " [将触发双向融合]" if len(parts) >= 2 and self.bidir_cb.isChecked() else ""
+        self.annotated_summary_label.setText(
+            f"已标注 {len(parts)} 个关键帧：{' 、 '.join(parts)}{tip}"
+        )
+
+    def _load_sequence_preview(self, folder: str) -> None:
+        self._image_paths = scan_image_sequence(folder)
+        self._keyframe_prompts.clear()
+        count = len(self._image_paths)
+
+        self.keyframe_combo.blockSignals(True)
+        self.keyframe_combo.clear()
+        for idx in range(count):
+            self.keyframe_combo.addItem(self._format_frame_label(idx))
+        self.keyframe_combo.blockSignals(False)
+
+        if count > 0:
+            self.seq_info_label.setText(f"已加载 {count} 张图片（按自然顺序排列）")
+            self.prompt_canvas.load_frame(self._image_paths[0], KeyframePrompt())
+            self._append_log(f"已加载目录: {folder} ({count} 张图片)")
+        else:
+            self.seq_info_label.setText("目录中未找到支持的图片文件")
+            self.prompt_canvas.clear_prompts()
+            self._append_log("警告: 选定目录下没有可处理的图片文件。")
+
+        self._refresh_summary_label()
+
+    def _on_keyframe_changed(self, idx: int) -> None:
+        if 0 <= idx < len(self._image_paths):
+            existing = self._keyframe_prompts.get(idx, KeyframePrompt())
+            self.prompt_canvas.load_frame(self._image_paths[idx], existing)
+
+    def _jump_to_opposite_frame(self) -> None:
+        if not self._image_paths:
+            return
+        mid_idx = len(self._image_paths) // 2
+        self.keyframe_combo.setCurrentIndex(mid_idx)
+
+    def _jump_to_last_frame(self) -> None:
+        if not self._image_paths:
+            return
+        self.keyframe_combo.setCurrentIndex(len(self._image_paths) - 1)
+
+    def _on_clear_box(self) -> None:
+        self.prompt_canvas.clear_box()
+
+    def _on_undo_point(self) -> None:
+        self.prompt_canvas.undo_point()
+
+    def _on_clear_current_frame(self) -> None:
+        self.prompt_canvas.clear_prompts()
+
+    def _on_clear_all_frames(self) -> None:
+        if not self._image_paths:
+            return
+        self._keyframe_prompts.clear()
+        for idx in range(len(self._image_paths)):
+            self.keyframe_combo.setItemText(idx, self._format_frame_label(idx))
+        self.prompt_canvas.set_prompt(KeyframePrompt(), emit_signal=False)
+        self._refresh_summary_label()
+
+    def _on_prompts_changed(self) -> None:
+        idx = self.keyframe_combo.currentIndex()
+        if idx < 0 or idx >= len(self._image_paths):
+            return
+
+        kp = self.prompt_canvas.get_prompt()
+        if kp.is_empty():
+            self._keyframe_prompts.pop(idx, None)
+        else:
+            self._keyframe_prompts[idx] = kp
+
+        self.keyframe_combo.setItemText(idx, self._format_frame_label(idx))
+        self._refresh_summary_label()
+
+    @staticmethod
+    def _infer_local_cfg(ckpt_path: str) -> str:
+        name = Path(ckpt_path).name.lower()
+        for key, cfg in LOCAL_CFG_MAP.items():
+            if key in name:
+                return cfg
+        return LOCAL_CFG_MAP["large"]
+
+    def _bundled_checkpoint(self) -> str:
+        model_id = str(self.model_combo.currentData())
+        model_name = next(
+            (name for name in ("base_plus", "large", "small", "tiny") if model_id.endswith(name.replace("_", "-"))),
+            "large",
+        )
+        filename = f"sam2.1_hiera_{model_name}.pt"
+        root_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates = [
+            root_dir / "models" / filename,
+            root_dir / "config" / filename,
+            exe_dir / "models" / filename,
+            exe_dir / "config" / filename,
+        ]
+        return str(next((path for path in candidates if path.is_file()), ""))
+
+    def _start_processing(self) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        input_dir = self.input_dir_edit.text().strip()
+        if not input_dir or not Path(input_dir).is_dir():
+            QMessageBox.warning(self, "提示", "请先选择有效的图片序列目录。")
+            return
+        if not self._image_paths:
+            self._load_sequence_preview(input_dir)
+            if not self._image_paths:
+                QMessageBox.warning(self, "提示", "该目录下没有找到图片文件。")
+                return
+
+        local_ckpt = self.local_ckpt_edit.text().strip().strip('"') or self._bundled_checkpoint()
+        if local_ckpt and not Path(local_ckpt).is_file():
+            QMessageBox.warning(self, "提示", f"指定的本地权重文件不存在：\n{local_ckpt}")
+            return
+        prompts_copy = {idx: kp.clone() for idx, kp in self._keyframe_prompts.items()}
+
+        cfg = ProcessConfig(
+            input_dir=input_dir,
+            model_id=self.model_combo.currentData(),
+            local_checkpoint=local_ckpt,
+            local_model_cfg=self._infer_local_cfg(local_ckpt) if local_ckpt else "",
+            keyframe_prompts=prompts_copy,
+            enable_bidirectional=self.bidir_cb.isChecked(),
+            infer_max_size=self.infer_size_spin.value(),
+            offload_video_to_cpu=self.offload_cb.isChecked(),
+            enable_subtle_aa=self.aa_cb.isChecked(),
+            aa_sigma=self.aa_sigma_spin.value(),
+            keep_original_size=self.keep_orig_cb.isChecked(),
+            target_width=self.target_w_spin.value(),
+            target_height=self.target_h_spin.value(),
+            margin_ratio=self.margin_spin.value() / 100.0,
+        )
+
+        self.start_btn.setText(
+            "Cancel" if self._applied_language == "en" else "中止"
+        )
+        self.start_btn.setObjectName("dangerBtn")
+        self.start_btn.style().unpolish(self.start_btn)
+        self.start_btn.style().polish(self.start_btn)
+        self.browse_btn.setEnabled(False)
+        self.busy_indicator.set_running(True)
+        self.status_label.setText("初始化任务...")
+
+        self._worker = BatchProcessWorker(cfg, self._tracker, parent=self)
+        self._worker.log_signal.connect(self._append_log)
+        self._worker.progress_signal.connect(self._on_progress)
+        self._worker.finished_signal.connect(self._on_finished)
+        self._worker.error_signal.connect(self._on_error)
+        self._worker.stopped_signal.connect(self._on_worker_stopped)
+        self._worker.finished.connect(self._on_worker_stopped)
+        self._worker.start()
+
+    def _cancel_processing(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self.start_btn.setEnabled(False)
+
+    def _on_progress(self, pct: int, stage_text: str) -> None:
+        self.status_label.setText(stage_text)
+
+    def _on_process_button_clicked(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._cancel_processing()
+        else:
+            self._start_processing()
+
+    def _on_finished(self, backup_dir: str, processed_paths: List[str]) -> None:
+        self._reset_buttons()
+        self.status_label.setText("处理完成")
+
+        self.compare_widget.load_results(backup_dir, processed_paths)
+        self.preview_360_widget.load_sequence(processed_paths)
+        self.tabs.setCurrentIndex(2)
+
+        QMessageBox.information(
+            self,
+            "处理完成",
+            f"已成功处理 {len(processed_paths)} 张图片并覆盖原路径。\n原图备份位于：\n{backup_dir}",
+        )
+
+    def _on_error(self, err_msg: str) -> None:
+        self._reset_buttons()
+        self.status_label.setText("Cancelled or failed" if self._applied_language == "en" else "执行中断或失败")
+        self._append_log(f"错误: {err_msg}")
+        QMessageBox.critical(self, "错误", err_msg)
+
+    def _on_worker_stopped(self) -> None:
+        self._reset_buttons()
+
+    def _reset_buttons(self) -> None:
+        self.start_btn.setEnabled(True)
+        self.start_btn.setText(
+            "Start Batch Processing" if self._applied_language == "en" else "开始批量处理"
+        )
+        self.start_btn.setObjectName("primaryBtn")
+        self.start_btn.style().unpolish(self.start_btn)
+        self.start_btn.style().polish(self.start_btn)
+        self.browse_btn.setEnabled(True)
+        self.busy_indicator.set_running(False)
