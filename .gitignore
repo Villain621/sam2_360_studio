@@ -1,0 +1,21 @@
+# 打包产物
+build/
+dist/
+# AI 模型权重
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+# Python 环境
+venv/
+.venv/
+env/
+__pycache__/
+*.pyc
+# Visual Studio
+.vs/
+# 敏感配置
+.env
+.env.*
+!.env.example
