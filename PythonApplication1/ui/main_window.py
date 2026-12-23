@@ -1042,10 +1042,13 @@ class MainWindow(QMainWindow):
         if not task or task.status != "completed" or not task.results_valid:
             return
         try:
-            self.compare_widget.load_results(task.backup_dir, task.processed_paths)
-            self.preview_360_widget.load_sequence(task.processed_paths)
-            self._viewed_task_id = task.id
-            self.tabs.setCurrentIndex(2)
+            if self._viewed_task_id != task.id:
+                self._viewed_task_id = None
+                self.compare_widget.load_results(task.backup_dir, task.processed_paths)
+                self.preview_360_widget.load_sequence(task.processed_paths)
+                self._viewed_task_id = task.id
+            if self.tabs.currentIndex() == 0:
+                self.tabs.setCurrentIndex(2)
         except Exception as exc:
             QMessageBox.warning(self, "提示", f"无法打开任务结果：{exc}")
 

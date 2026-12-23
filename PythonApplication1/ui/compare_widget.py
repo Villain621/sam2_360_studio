@@ -10,8 +10,7 @@ from PySide6.QtWidgets import (
    QVBoxLayout,
    QWidget,
 )
-from core.file_manager import load_image_rgb
-from ui.prompt_canvas import numpy_rgb_to_qpixmap
+from ui.preview_loader import PreviewLoader
 
 class SplitCompareCanvas(QWidget):
    """支持鼠标直接左右拖拽分割线的双图对比画布。"""
@@ -24,6 +23,7 @@ class SplitCompareCanvas(QWidget):
        self._dragging = False
        self._language = "zh-CN"
        self._theme = "dark"
+       self.message = ""
        self.setCursor(Qt.SplitHCursor)
    def set_language(self, language: str) -> None:
        self._language = language
@@ -66,9 +66,9 @@ class SplitCompareCanvas(QWidget):
            painter.drawText(
                self.rect(),
                Qt.AlignCenter,
-               "After processing, drag to compare the original and result"
+               self.message or ("After processing, drag to compare the original and result"
                if self._language == "en"
-               else "批处理完成后，可在此滑动对比“处理前（备份原图） vs 处理后”效果",
+               else "批处理完成后，可在此滑动对比“处理前（备份原图） vs 处理后”效果"),
            )
            return
        split_x = int(self.width() * self._split_ratio)
@@ -113,6 +113,8 @@ class CompareSliderWidget(QWidget):
        top_bar.addWidget(self.frame_combo, 1)
        layout.addLayout(top_bar)
        self.canvas = SplitCompareCanvas()
+       self.loader = PreviewLoader(self, capacity=2, offsets=(0,))
+       self.loader.ready.connect(self._display_pair)
        layout.addWidget(self.canvas, 1)
        slider_row = QHBoxLayout()
        self.split_label = QLabel("分割位置:")
@@ -131,30 +133,39 @@ class CompareSliderWidget(QWidget):
        self.canvas.set_language(language)
    def set_theme(self, theme: str) -> None:
        self.canvas.set_theme(theme)
+   def showEvent(self, event):
+       super().showEvent(event)
+       self.loader.set_active(True)
+
+   def hideEvent(self, event):
+       self.loader.set_active(False)
+       super().hideEvent(event)
+
    def load_results(self, backup_dir: str, processed_paths: List[str]) -> None:
        self._backup_dir = Path(backup_dir)
        self._processed_paths = [Path(p) for p in processed_paths]
        self.frame_combo.blockSignals(True)
        self.frame_combo.clear()
-       for idx, p in enumerate(self._processed_paths):
-           self.frame_combo.addItem(f"[{idx + 1}/{len(self._processed_paths)}] {p.name}")
+       count = len(self._processed_paths)
+       self.frame_combo.addItems([f"[{i+1}/{count}] {p.name}"
+                                  for i, p in enumerate(self._processed_paths)])
        self.frame_combo.blockSignals(False)
-       if self._processed_paths:
-           self.frame_combo.setCurrentIndex(0)
-           self._load_selected_pair(0)
-       else:
-           self.canvas.set_images(None, None)
+       self.canvas.message = ""
+       self.canvas.setToolTip("")
+       self.canvas.set_images(None, None)
+       pairs = [(self._backup_dir / p.name, p) for p in self._processed_paths]
+       self.loader.reset(pairs, 2048)
+
    def _load_selected_pair(self, idx: int) -> None:
-       if self._backup_dir is None or idx < 0 or idx >= len(self._processed_paths):
+       self.loader.request(idx)
+
+   def _display_pair(self, idx, pixels, error):
+       self.canvas.setToolTip(error)
+       if pixels:
+           self.canvas.message = ""
+           self.canvas.set_images(*pixels)
            return
-       after_path = self._processed_paths[idx]
-       before_path = self._backup_dir / after_path.name
-       if not before_path.exists() or not after_path.exists():
-           return
-       before_pix = numpy_rgb_to_qpixmap(load_image_rgb(before_path))
-       after_pix = numpy_rgb_to_qpixmap(load_image_rgb(after_path))
-       self.canvas.set_images(before_pix, after_pix)
-
-
-
-
+       english = self._language == "en"
+       self.canvas.message = (("Could not load comparison" if english else "对比图片读取失败")
+                              if error else ("Loading…" if english else "正在加载对比图片…"))
+       self.canvas.set_images(None, None)

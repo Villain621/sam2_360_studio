@@ -1,7 +1,6 @@
-from pathlib import Path
 from typing import List
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import QColor, QMouseEvent, QPainter
 from PySide6.QtWidgets import (
    QHBoxLayout,
    QLabel,
@@ -9,8 +8,7 @@ from PySide6.QtWidgets import (
    QVBoxLayout,
    QWidget,
 )
-from core.file_manager import load_image_rgb
-from ui.prompt_canvas import numpy_rgb_to_qpixmap
+from ui.preview_loader import PreviewLoader
 from ui.effects import MotionButton
 
 class TurntableCanvas(QWidget):
@@ -20,47 +18,51 @@ class TurntableCanvas(QWidget):
        super().__init__(parent)
        self.setMinimumSize(460, 360)
        self.setCursor(Qt.OpenHandCursor)
-       self._frames: List[QPixmap] = []
+       self._count = 0
+       self._pix = None
        self._current_idx: int = 0
+       self._displayed_idx = 0
        self._dragging = False
        self._drag_start_x = 0.0
        self._drag_start_idx = 0
        self._pixels_per_frame = 12.0  # 鼠标每拖动 12px 切换 1 帧
        self._language = "zh-CN"
        self._theme = "dark"
+       self.message = ""
    def set_language(self, language: str) -> None:
        self._language = language
        self.update()
    def set_theme(self, theme: str) -> None:
        self._theme = theme
        self.update()
-   def set_frames(self, frames: List[QPixmap]) -> None:
-       self._frames = frames
+   def reset(self, count):
+       self._count = count
        self._current_idx = 0
-       self.frame_changed.emit(0)
+       self._dragging = False
+       self._pix = None
+       self.message = ""
+       self.setToolTip("")
        self.update()
+
    def set_frame_index(self, idx: int) -> None:
-       if not self._frames:
-           return
-       self._current_idx = idx % len(self._frames)
-       self.update()
+       if self._count:
+           self._current_idx = idx % self._count
+           self.frame_changed.emit(self._current_idx)
+
    def step_next(self) -> None:
-       if not self._frames:
-           return
-       self._current_idx = (self._current_idx + 1) % len(self._frames)
-       self.frame_changed.emit(self._current_idx)
-       self.update()
+       self.set_frame_index(self._current_idx + 1)
+
    def mousePressEvent(self, event: QMouseEvent) -> None:
-       if event.button() == Qt.LeftButton and self._frames:
+       if event.button() == Qt.LeftButton and self._count:
            self._dragging = True
            self._drag_start_x = event.position().x()
            self._drag_start_idx = self._current_idx
            self.setCursor(Qt.ClosedHandCursor)
    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-       if self._dragging and self._frames:
+       if self._dragging and self._count:
            dx = event.position().x() - self._drag_start_x
            delta_frames = int(round(dx / self._pixels_per_frame))
-           new_idx = (self._drag_start_idx + delta_frames) % len(self._frames)
+           new_idx = (self._drag_start_idx + delta_frames) % self._count
            if new_idx != self._current_idx:
                self._current_idx = new_idx
                self.frame_changed.emit(self._current_idx)
@@ -72,28 +74,28 @@ class TurntableCanvas(QWidget):
        painter = QPainter(self)
        painter.setRenderHint(QPainter.SmoothPixmapTransform)
        painter.fillRect(self.rect(), QColor("#ffffff" if self._theme == "light" else "#121418"))
-       if not self._frames:
+       if self._pix is None:
            painter.setPen(QColor("#596579" if self._theme == "light" else "#7c8594"))
            painter.drawText(
                self.rect(),
                Qt.AlignCenter,
-               "After processing, drag left or right to inspect the 360° sequence"
+               self.message or ("After processing, drag left or right to inspect the 360° sequence"
                if self._language == "en"
-               else "批处理完成后，可在此按住鼠标左右拖动\n以 360° 序列帧动画检查物体居中稳定性与连贯性",
+               else "批处理完成后，可在此按住鼠标左右拖动\n以 360° 序列帧动画检查物体居中稳定性与连贯性"),
            )
            return
-       pix = self._frames[self._current_idx]
+       pix = self._pix
        scaled = pix.size().scaled(self.size(), Qt.KeepAspectRatio)
        x = (self.width() - scaled.width()) // 2
        y = (self.height() - scaled.height()) // 2
        painter.drawPixmap(QRect(x, y, scaled.width(), scaled.height()), pix)
        # 左上角显示帧序号与角度估算
-       n = len(self._frames)
-       angle = int(round((self._current_idx / max(1, n)) * 360))
+       n = self._count
+       angle = int(round((self._displayed_idx / max(1, n)) * 360))
        badge_text = (
-           f"Frame {self._current_idx + 1}/{n}  (~{angle}°)"
+           f"Frame {self._displayed_idx + 1}/{n}  (~{angle}°)"
            if self._language == "en"
-           else f"帧 {self._current_idx + 1}/{n}  (~{angle}°)"
+           else f"帧 {self._displayed_idx + 1}/{n}  (~{angle}°)"
        )
        painter.fillRect(12, 12, 145, 26, QColor(24, 26, 31, 185))
        painter.setPen(QColor("#ffffff"))
@@ -110,10 +112,14 @@ class Preview360Widget(QWidget):
        self._timer.timeout.connect(self._on_timer_tick)
        layout = QVBoxLayout(self)
        self.canvas = TurntableCanvas()
+       self.loader = PreviewLoader(self, capacity=12, offsets=(0, 1, 2, -1, 3, -2))
+       self.loader.ready.connect(self._display_frame)
        self.canvas.frame_changed.connect(self._sync_slider)
+       self.canvas.frame_changed.connect(self.loader.request)
        layout.addWidget(self.canvas, 1)
        ctrl_row = QHBoxLayout()
        self.play_btn = MotionButton("自动旋转")
+       self.play_btn.setEnabled(False)
        self.play_btn.clicked.connect(self._toggle_play)
        ctrl_row.addWidget(self.play_btn)
        self.slider = QSlider(Qt.Horizontal)
@@ -133,37 +139,51 @@ class Preview360Widget(QWidget):
        self._sync_slider(self.canvas._current_idx)
    def set_theme(self, theme: str) -> None:
        self.canvas.set_theme(theme)
-   def load_sequence(self, image_paths: List[str], max_preview_dim: int = 900) -> None:
-       """将处理后的序列缓存为轻量 QPixmap 列表，确保 360° 拖拽零卡顿。"""
+   def showEvent(self, event):
+       super().showEvent(event)
+       self.loader.set_active(True)
+
+   def hideEvent(self, event):
        self._stop_play()
-       frames: List[QPixmap] = []
-       for p_str in image_paths:
-           rgb = load_image_rgb(Path(p_str))
-           pix = numpy_rgb_to_qpixmap(rgb)
-           if max(pix.width(), pix.height()) > max_preview_dim:
-               pix = pix.scaled(
-                   max_preview_dim,
-                   max_preview_dim,
-                   Qt.KeepAspectRatio,
-                   Qt.SmoothTransformation,
-               )
-           frames.append(pix)
-       self.canvas.set_frames(frames)
+       self.loader.set_active(False)
+       super().hideEvent(event)
+
+   def load_sequence(self, image_paths: List[str], max_preview_dim: int = 900) -> None:
+       self._stop_play()
+       count = len(image_paths)
+       self.canvas.reset(count)
+       self.play_btn.setEnabled(count > 1)
        self.slider.blockSignals(True)
-       self.slider.setRange(0, max(0, len(frames) - 1))
-       self.slider.setValue(0)
+       self.slider.setRange(0, max(0, count - 1))
        self.slider.blockSignals(False)
-       self.frame_label.setText(f"1 / {len(frames)}" if frames else "0 / 0")
+       self._sync_slider(0)
+       self.loader.reset([(path,) for path in image_paths], max_preview_dim)
+
+   def _display_frame(self, idx, pixels, error):
+       english = self._language == "en"
+       self.canvas.setToolTip(error)
+       if pixels:
+           self.canvas._pix = pixels[0]
+           self.canvas._displayed_idx = idx
+           self.canvas.message = ""
+       elif error:
+           self.canvas._pix = None
+           self.canvas.message = "Frame unavailable" if english else "此帧读取失败"
+       elif self.canvas._pix is None:
+           self.canvas.message = "Loading…" if english else "正在加载预览…"
+       self.canvas.update()
+
    def _sync_slider(self, idx: int) -> None:
-       total = self.slider.maximum() + 1 if self.slider.maximum() >= 0 else 0
+       total = self.canvas._count
        self.slider.blockSignals(True)
        self.slider.setValue(idx)
        self.slider.blockSignals(False)
-       self.frame_label.setText(
-           f"Frame {idx + 1} / {total}" if self._language == "en" else f"{idx + 1} / {total}"
-       )
+       label = f"{idx + 1 if total else 0} / {total}"
+       self.frame_label.setText(("Frame " if self._language == "en" else "") + label)
+
    def _on_timer_tick(self) -> None:
-       self.canvas.step_next()
+       if self.canvas._current_idx in self.loader.cache:
+           self.canvas.step_next()
    def _toggle_play(self) -> None:
        if self._playing:
            self._stop_play()

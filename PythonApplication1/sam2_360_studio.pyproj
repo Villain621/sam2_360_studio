@@ -37,6 +37,7 @@
     <Compile Include="ui\compare_widget.py" />
     <Compile Include="main.py" />
     <Compile Include="ui\preview_360_widget.py" />
+    <Compile Include="ui\preview_loader.py" />
     <Compile Include="ui\prompt_canvas.py" />
     <Compile Include="ui\settings_dialog.py" />
     <Compile Include="ui\styles.py" />
