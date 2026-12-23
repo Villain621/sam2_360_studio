@@ -1,0 +1,103 @@
+"""Offscreen GUI smoke test; run directly with PySide6 and Pillow installed."""
+import os
+import sys
+import types
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ["QT_QPA_PLATFORM"]="offscreen"
+from PySide6.QtCore import QObject, Signal, QSettings
+from PySide6.QtWidgets import QApplication
+from PySide6.QtTest import QTest
+# UI smoke test doesn't initialise torch, SAM2 or model weights.
+class FakeTaskManager(QObject):
+    task_added=Signal(int); task_changed=Signal(int); task_removed=Signal(int); queue_changed=Signal()
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.tasks={}; self.has_active_tasks=False; self.running_count=0
+    def device_summary(self): return "GPU: serial"
+mod=types.ModuleType("core.task_manager"); mod.BatchTaskManager=FakeTaskManager
+sys.modules["core.task_manager"]=mod
+from ui.main_window import MainWindow
+from ui.effects import MotionButton
+from config import KeyframePrompt
+from PIL import Image
+app=QApplication([])
+with tempfile.TemporaryDirectory() as tmp:
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    for fmt in (QSettings.Format.IniFormat, QSettings.Format.NativeFormat):
+        for scope in (QSettings.Scope.UserScope, QSettings.Scope.SystemScope):
+            QSettings.setPath(fmt, scope, tmp)
+    w=MainWindow(); w.show()
+    assert Path(w._settings.fileName()).is_relative_to(Path(tmp))
+    assert w._applied_motion
+    QTest.qWait(200)
+    print("main window",w.width(),w.height(),"layout",w.centralWidget().layout().count())
+    for idx in range(3):
+        w.tabs.setCurrentIndex(idx); app.processEvents()
+        p=w.settings_btn.mapTo(w,w.settings_btn.rect().bottomRight())
+        print("tab",idx,"settings",p.x(),p.y(),"footer",w._preview_footers[idx].indexOf(w.settings_btn))
+        assert w._preview_footers[idx].indexOf(w.settings_btn)>=0
+        assert p.x()>w.width()-60 and p.y()>w.height()-60
+        assert all(w._preview_footers[j].indexOf(w.settings_btn)<0 for j in range(3) if j!=idx)
+        assert not w.grab().isNull()
+    w.tabs.setCurrentIndex(0); app.processEvents()
+    orig=w.keyframe_combo.mapTo(w,w.keyframe_combo.rect().center())
+    for b in (w.clear_box_btn,w.undo_pt_btn,w.clear_cur_btn,w.clear_all_btn):
+        assert b.text()=="" and not b.icon().isNull() and b.toolTip()
+        pos=b.mapTo(w,b.rect().center())
+        assert abs(pos.y()-orig.y())<=2
+    assert not w.mode_box_btn.icon().isNull() and not w.mode_point_btn.icon().isNull()
+    folder=Path(tmp)/"images"; folder.mkdir()
+    for i in range(2): Image.new("RGB",(100,80),(100,110,120)).save(folder/f"{i}.png")
+    w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
+    w.mode_point_btn.click(); assert w.prompt_canvas._mode=="point"
+    w.mode_box_btn.click(); assert w.prompt_canvas._mode=="box"
+    w.prompt_canvas.set_prompt(KeyframePrompt(points=[(15.0,15.0),(20.0,20.0)],labels=[1,0],box=(4.0,4.0,65.0,55.0)))
+    w.clear_box_btn.click(); assert w.prompt_canvas.box is None and len(w.prompt_canvas.points)==2
+    w.undo_pt_btn.click(); assert len(w.prompt_canvas.points)==1
+    w.clear_cur_btn.click(); assert not w._keyframe_prompts
+    w.prompt_canvas.set_prompt(KeyframePrompt(points=[(15.0,15.0)],labels=[1]))
+    w.keyframe_combo.setCurrentIndex(1)
+    w.prompt_canvas.set_prompt(KeyframePrompt(points=[(20.0,20.0)],labels=[1]))
+    assert len(w._keyframe_prompts)==2
+    w.clear_all_btn.click(); assert not w._keyframe_prompts
+    w._apply_language("en"); w._apply_theme("light"); app.processEvents()
+    assert w.clear_all_btn.toolTip()=="Clear all frames"
+    assert w.mode_box_btn.text()=="Box Mode"
+    assert not w.grab().isNull()
+    w.settings_btn.click(); app.processEvents()
+    assert w.settings_dialog.isVisible()
+    w.settings_dialog.motion_checkbox.setChecked(False)
+    assert not w.centralWidget()._timer.isActive() and not w.clear_all_btn._motion_enabled
+    w.settings_dialog.motion_checkbox.setChecked(True)
+    assert w.centralWidget()._timer.isActive()
+    w.settings_dialog.close(); app.processEvents()
+    assert w._applied_motion
+    w.settings_btn.click(); app.processEvents()
+    w.settings_dialog.motion_checkbox.setChecked(False)
+    w._save_preferences(); app.processEvents()
+    assert not w._settings.value("motion_enabled", True, type=bool)
+    w._apply_motion(True)
+    # Check animation interpolation deterministically, independent of mouse
+    # movement / delayed leave events from the offscreen window manager.
+    button = MotionButton("Test")
+    button._animate(button._hover_animation, 0.0, 1.0, 100)
+    button._hover_animation.setCurrentTime(50)
+    assert 0.0 < button._hover_level < 1.0
+    button._hover_animation.setCurrentTime(100)
+    assert button._hover_level == 1.0
+    button.pressed.emit()
+    button._press_animation.setCurrentTime(85)
+    assert button._press_level == 1.0
+    button.setEnabled(False)
+    assert button._hover_level == 0.0 and button._press_level == 0.0
+    w.resize(1024, 768); app.processEvents()
+    for idx in range(3):
+        w.tabs.setCurrentIndex(idx); app.processEvents()
+        assert w.settings_btn.isVisible()
+        p=w.settings_btn.mapTo(w,w.settings_btn.rect().bottomRight())
+        assert p.x()>w.width()-60 and p.y()>w.height()-60
+    w.close()
+    print("All Qt layout, actions, localization, themes, motion, and footer tests passed.")

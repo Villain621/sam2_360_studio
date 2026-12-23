@@ -122,6 +122,7 @@ class CompareSliderWidget(QWidget):
        self.slider.setValue(500)
        self.slider.valueChanged.connect(lambda v: self.canvas.set_split_ratio(v / 1000.0))
        slider_row.addWidget(self.slider, 1)
+       self.footer_layout = slider_row
        layout.addLayout(slider_row)
    def set_language(self, language: str) -> None:
        self._language = language

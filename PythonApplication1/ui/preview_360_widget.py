@@ -5,13 +5,13 @@ from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPixmap
 from PySide6.QtWidgets import (
    QHBoxLayout,
    QLabel,
-   QPushButton,
    QSlider,
    QVBoxLayout,
    QWidget,
 )
 from core.file_manager import load_image_rgb
 from ui.prompt_canvas import numpy_rgb_to_qpixmap
+from ui.effects import MotionButton
 
 class TurntableCanvas(QWidget):
    """支持鼠标左右无缝循环拖拽旋转的 360° 序列帧播放器画布。"""
@@ -113,7 +113,7 @@ class Preview360Widget(QWidget):
        self.canvas.frame_changed.connect(self._sync_slider)
        layout.addWidget(self.canvas, 1)
        ctrl_row = QHBoxLayout()
-       self.play_btn = QPushButton("自动旋转")
+       self.play_btn = MotionButton("自动旋转")
        self.play_btn.clicked.connect(self._toggle_play)
        ctrl_row.addWidget(self.play_btn)
        self.slider = QSlider(Qt.Horizontal)
@@ -124,6 +124,7 @@ class Preview360Widget(QWidget):
        self.frame_label.setMinimumWidth(64)
        self.frame_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
        ctrl_row.addWidget(self.frame_label)
+       self.footer_layout = ctrl_row
        layout.addLayout(ctrl_row)
    def set_language(self, language: str) -> None:
        self._language = language

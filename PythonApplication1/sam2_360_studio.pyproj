@@ -40,6 +40,7 @@
     <Compile Include="ui\prompt_canvas.py" />
     <Compile Include="ui\settings_dialog.py" />
     <Compile Include="ui\styles.py" />
+    <Compile Include="ui\effects.py" />
     <Compile Include="ui\__init__.py" />
   </ItemGroup>
   <ItemGroup>

@@ -35,6 +35,8 @@ class PromptCanvasWidget(QWidget):
         self._pixmap: Optional[QPixmap] = None
         self._orig_w = 0
         self._orig_h = 0
+        self._theme = "dark"
+        self._language = "zh-CN"
         self._draw_rect = QRect()
 
         self._mode: str = self.MODE_BOX
@@ -48,6 +50,14 @@ class PromptCanvasWidget(QWidget):
         self._dragging_box = False
         self._drag_start = QPoint()
         self._drag_curr = QPoint()
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_language(self, language: str) -> None:
+        self._language = language
+        self.update()
 
     def set_mode(self, mode: str) -> None:
         self._mode = mode
@@ -185,14 +195,15 @@ class PromptCanvasWidget(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#121418"))
+        painter.fillRect(self.rect(), QColor("#e9edf3" if self._theme == "light" else "#121418"))
 
         if self._pixmap is None or self._pixmap.isNull():
-            painter.setPen(QColor("#7c8594"))
+            painter.setPen(QColor("#596579" if self._theme == "light" else "#7c8594"))
             painter.drawText(
                 self.rect(),
                 Qt.AlignCenter,
-                "请选择输入图片文件夹\n支持在多个关键帧上绘制 Bounding Box（框选）+ 精细标点",
+                "Choose an image sequence folder\nDraw boxes and refine points on multiple keyframes"
+                if self._language == "en" else "请选择输入图片文件夹\n支持在多个关键帧上绘制 Bounding Box（框选）+ 精细标点",
             )
             return
 

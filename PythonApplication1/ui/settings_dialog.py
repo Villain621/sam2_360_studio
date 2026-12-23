@@ -1,10 +1,12 @@
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QComboBox, QDialog, QFormLayout, QHBoxLayout, QPushButton, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QTabWidget, QVBoxLayout, QWidget
+from ui.effects import MotionButton
 
 
 class SettingsDialog(QDialog):
     language_changed = Signal(str)
     theme_changed = Signal(str)
+    motion_changed = Signal(bool)
     apply_requested = Signal()
     save_requested = Signal()
     cancel_requested = Signal()
@@ -35,6 +37,10 @@ class SettingsDialog(QDialog):
             lambda: self.theme_changed.emit(self.theme_combo.currentData())
         )
         self.general_layout.addRow("界面主题:", self.theme_combo)
+        self.motion_checkbox = QCheckBox("启用界面动效")
+        self.motion_checkbox.setChecked(True)
+        self.motion_checkbox.toggled.connect(self.motion_changed.emit)
+        self.general_layout.addRow(self.motion_checkbox)
         self.tabs.addTab(self.general_page, "常规")
 
         self.model_page = QWidget()
@@ -47,12 +53,12 @@ class SettingsDialog(QDialog):
 
         self.action_row = QHBoxLayout()
         self.action_row.addStretch(1)
-        self.apply_button = QPushButton("应用")
+        self.apply_button = MotionButton("应用")
         self.apply_button.clicked.connect(self.apply_requested.emit)
-        self.save_button = QPushButton("保存")
+        self.save_button = MotionButton("保存")
         self.save_button.setObjectName("primaryBtn")
         self.save_button.clicked.connect(self.save_requested.emit)
-        self.cancel_button = QPushButton("取消")
+        self.cancel_button = MotionButton("取消")
         self.cancel_button.clicked.connect(self.cancel_requested.emit)
         self.action_row.addWidget(self.apply_button)
         self.action_row.addWidget(self.save_button)
@@ -61,6 +67,7 @@ class SettingsDialog(QDialog):
 
     def set_language(self, language: str) -> None:
         english = language == "en"
+        self.motion_checkbox.setText("Enable UI animation" if english else "启用界面动效")
         self.apply_button.setText("Apply" if english else "应用")
         self.save_button.setText("Save" if english else "保存")
         self.cancel_button.setText("Cancel" if english else "取消")

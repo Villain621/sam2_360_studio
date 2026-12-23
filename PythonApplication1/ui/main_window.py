@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
-    QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTabWidget,
@@ -36,6 +36,7 @@ from config import KeyframePrompt, LOCAL_CFG_MAP, ProcessConfig, SAM2_HF_MODELS
 from core.task_manager import BatchTaskManager
 from core.task_scheduler import ACTIVE, TERMINAL, capture_sequence
 from ui.compare_widget import CompareSliderWidget
+from ui.effects import FlowBackdrop, MotionButton
 from ui.preview_360_widget import Preview360Widget
 from ui.prompt_canvas import PromptCanvasWidget
 from ui.settings_dialog import SettingsDialog
@@ -92,6 +93,7 @@ class MainWindow(QMainWindow):
         self._settings = QSettings("SAM2 360 Studio", "SAM2 360 Studio")
         self._applied_language = "zh-CN"
         self._applied_theme = "dark"
+        self._applied_motion = True
         self._committed_language = "zh-CN"
         self._committed_theme = "dark"
         self._committed_settings = {}
@@ -114,6 +116,7 @@ class MainWindow(QMainWindow):
         self._restore_preferences()
         self.settings_dialog.language_changed.connect(self._set_language)
         self.settings_dialog.theme_changed.connect(self._set_theme)
+        self.settings_dialog.motion_changed.connect(self._apply_motion)
         self.settings_dialog.apply_requested.connect(self._apply_preferences)
         self.settings_dialog.save_requested.connect(self._save_preferences)
         self.settings_dialog.cancel_requested.connect(self._cancel_preferences)
@@ -136,6 +139,7 @@ class MainWindow(QMainWindow):
         return {
             "language": self._applied_language,
             "theme": self._applied_theme,
+            "motion_enabled": self._applied_motion,
             "model_id": self.model_combo.currentData(),
             "local_checkpoint": self.local_ckpt_edit.text().strip(),
             "infer_max_size": self.infer_size_spin.value(),
@@ -150,6 +154,11 @@ class MainWindow(QMainWindow):
         }
 
     def _apply_settings_snapshot(self, snapshot: dict) -> None:
+        motion = bool(snapshot.get("motion_enabled", True))
+        self.settings_dialog.motion_checkbox.blockSignals(True)
+        self.settings_dialog.motion_checkbox.setChecked(motion)
+        self.settings_dialog.motion_checkbox.blockSignals(False)
+        self._apply_motion(motion)
         model_idx = self.model_combo.findData(snapshot.get("model_id"))
         if model_idx >= 0:
             self.model_combo.blockSignals(True)
@@ -174,6 +183,7 @@ class MainWindow(QMainWindow):
         snapshot = {
             "language": language,
             "theme": theme,
+            "motion_enabled": self._settings.value("motion_enabled", True, type=bool),
             "model_id": self._settings.value("model_id", self.model_combo.currentData()),
             "local_checkpoint": self._settings.value("local_checkpoint", ""),
             "infer_max_size": int(self._settings.value("infer_max_size", 1536)),
@@ -215,6 +225,16 @@ class MainWindow(QMainWindow):
         )
         self.compare_widget.set_theme(theme)
         self.preview_360_widget.set_theme(theme)
+        self.prompt_canvas.set_theme(theme)
+        self.centralWidget().set_theme(theme)
+        for button in self.findChildren(MotionButton):
+            button.set_theme(theme)
+
+    def _apply_motion(self, enabled: bool) -> None:
+        self._applied_motion = bool(enabled)
+        self.centralWidget().set_motion_enabled(enabled)
+        for button in self.findChildren(MotionButton):
+            button.set_motion_enabled(enabled)
 
     def _apply_preferences(self) -> None:
         self._committed_language = self._applied_language
@@ -283,10 +303,9 @@ class MainWindow(QMainWindow):
             "就绪": "Ready",
             "运行日志": "Run Log",
             "当前帧:": "Current frame:",
-            "跳至 180° 帧": "Jump to 180° Frame",
-            "跳至末帧": "Jump to Last Frame",
-            "框选模式 (Bounding Box)": "Box Mode (Bounding Box)",
-            "标点微调 (左前景 / 右背景)": "Point Refinement (Left: Foreground / Right: Background)",
+            "框选模式": "Box Mode",
+            "标点微调": "Point Refinement",
+            "启用界面动效": "Enable UI animation",
             "清除当前框": "Clear Current Box",
             "撤销标点": "Undo Point",
             "清空当前帧": "Clear Current Frame",
@@ -302,7 +321,7 @@ class MainWindow(QMainWindow):
             "1. 序列目录（覆盖前自动无损备份）": "1. Sequence Folder (Automatic Backup Before Overwrite)",
             "2. SAM 2 序列追踪模型": "2. SAM 2 Sequence Tracking Model",
             "3. 边缘与 360° 全局居中裁剪": "3. Edges & Global 360° Centered Crop",
-            "推荐用法：先用【框选模式】框住整个产品，再切到【标点微调】在黑色进气口等暗部补点（绿点）；随后切到另一角度帧（如 180° 帧或末帧）同样标注，即可触发双向传播融合。": "Suggested: box the product, add foreground points on dark areas, then annotate another angle to enable bidirectional fusion.",
+            "推荐用法：先用【框选模式】框住整个产品，再切到【标点微调】在黑色进气口等暗部补点（绿点）；随后从当前帧列表选择另一角度并标注，即可触发双向传播融合。": "Suggested: box the product, add foreground points on dark areas, then annotate another angle to enable bidirectional fusion.",
             "已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）": "Keyframes: none (defaults to the center of frame 1)",
         }
         self.setWindowTitle(
@@ -370,22 +389,48 @@ class MainWindow(QMainWindow):
         )
         self.compare_widget.set_language(language)
         self.preview_360_widget.set_language(language)
+        self.prompt_canvas.set_language(language)
+        self._translate_annotation_controls(language)
+        self._refresh_summary_label()
         self._translate_task_controls()
 
+    def _translate_annotation_controls(self, language):
+        english = language == "en"
+        labels = (
+            (self.clear_box_btn, "清除当前框", "Clear current box"),
+            (self.undo_pt_btn, "撤销标点", "Undo last point"),
+            (self.clear_cur_btn, "清空当前帧", "Clear current frame"),
+            (self.clear_all_btn, "清空全部帧", "Clear all frames"),
+            (self.mode_box_btn, "框选模式：拖动鼠标绘制目标框", "Box mode: drag to draw a bounding box"),
+            (self.mode_point_btn, "标点微调：左键前景点／右键背景点", "Point refinement: left foreground / right background"),
+            (self.settings_btn, "设置", "Settings"),
+        )
+        for button, zh, en in labels:
+            label = en if english else zh
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+
+    def _dock_settings_button(self, index):
+        if not 0 <= index < len(self._preview_footers):
+            return
+        for layout in self._preview_footers:
+            layout.removeWidget(self.settings_btn)
+        self._preview_footers[index].addWidget(
+            self.settings_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.settings_btn.show()
+
     def _build_ui(self) -> None:
-        central = QWidget()
+        central = FlowBackdrop()
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
         root_layout.setContentsMargins(14, 14, 14, 14)
         root_layout.setSpacing(10)
 
-        header_layout = QHBoxLayout()
-        header_layout.addStretch(1)
-        self.settings_btn = QPushButton("设置")
+        # The settings button is docked in each active tab's existing footer.
+        self.settings_btn = MotionButton("设置", icon_name="settings")
+        self.settings_btn.setObjectName("settingsBtn")
         self.settings_btn.clicked.connect(self.show_settings)
-        header_layout.addWidget(self.settings_btn)
-        root_layout.addLayout(header_layout)
-
         splitter = QSplitter(Qt.Horizontal)
         root_layout.addWidget(splitter, 1)
 
@@ -404,14 +449,15 @@ class MainWindow(QMainWindow):
         self.input_dir_edit = QLineEdit()
         self.input_dir_edit.setReadOnly(True)
         self.input_dir_edit.setPlaceholderText("选择 360° 产品序列图片目录...")
-        self.browse_btn = QPushButton("选择目录")
+        self.browse_btn = MotionButton("选择目录")
         self.browse_btn.clicked.connect(self._choose_input_dir)
         path_row.addWidget(self.input_dir_edit, 1)
         path_row.addWidget(self.browse_btn)
         dir_layout.addLayout(path_row)
 
         self.seq_info_label = QLabel("未加载序列（将自动创建 backup_original_时间戳 备份）")
-        self.seq_info_label.setStyleSheet("color: #8f9bb3; font-size: 12px;")
+        self.seq_info_label.setObjectName("mutedText")
+        self.seq_info_label.setWordWrap(True)
         dir_layout.addWidget(self.seq_info_label)
         left_layout.addWidget(dir_group)
 
@@ -428,7 +474,7 @@ class MainWindow(QMainWindow):
         ckpt_row = QHBoxLayout()
         self.local_ckpt_edit = QLineEdit()
         self.local_ckpt_edit.setPlaceholderText("留空时使用随程序打包的模型权重")
-        ckpt_btn = QPushButton("浏览")
+        ckpt_btn = MotionButton("浏览")
         ckpt_btn.clicked.connect(self._choose_local_ckpt)
         ckpt_row.addWidget(self.local_ckpt_edit, 1)
         ckpt_row.addWidget(ckpt_btn)
@@ -468,7 +514,7 @@ class MainWindow(QMainWindow):
             "ViTMatte 边缘精修：始终启用；优先使用程序目录下的 Vitmatte 权重"
         )
         self.vitmatte_info_label.setWordWrap(True)
-        self.vitmatte_info_label.setStyleSheet("color: #8f9bb3; font-size: 12px;")
+        self.vitmatte_info_label.setObjectName("mutedText")
         proc_form.addRow(self.vitmatte_info_label)
 
         self.keep_orig_cb = QCheckBox("仅替换白底，保持原图尺寸不裁剪")
@@ -500,7 +546,7 @@ class MainWindow(QMainWindow):
 
         # 4. 执行按钮与忙碌指示器
         btn_row = QHBoxLayout()
-        self.start_btn = QPushButton("提交处理任务")
+        self.start_btn = MotionButton("提交处理任务")
         self.start_btn.setObjectName("primaryBtn")
         self.start_btn.clicked.connect(self._submit_task)
         self.busy_indicator = BusyIndicator()
@@ -509,7 +555,7 @@ class MainWindow(QMainWindow):
         left_layout.addLayout(btn_row)
 
         self.status_label = QLabel("就绪")
-        self.status_label.setStyleSheet("color: #9aa4b4;")
+        self.status_label.setObjectName("mutedText")
         left_layout.addWidget(self.status_label)
 
         # Tasks remain visible while annotating another product.
@@ -534,17 +580,17 @@ class MainWindow(QMainWindow):
         self.task_stage_label.setMaximumHeight(48)
         task_layout.addWidget(self.task_stage_label)
         task_actions = QHBoxLayout()
-        self.task_view_btn = QPushButton("查看结果")
+        self.task_view_btn = MotionButton("查看结果")
         self.task_view_btn.clicked.connect(self._view_task_results)
-        self.task_cancel_btn = QPushButton("取消任务")
+        self.task_cancel_btn = MotionButton("取消任务")
         self.task_cancel_btn.clicked.connect(self._cancel_selected_task)
-        self.task_remove_btn = QPushButton("清除记录")
+        self.task_remove_btn = MotionButton("清除记录")
         self.task_remove_btn.clicked.connect(self._remove_selected_task)
         for button in (self.task_view_btn, self.task_cancel_btn, self.task_remove_btn):
             button.setEnabled(False)
             task_actions.addWidget(button)
         task_layout.addLayout(task_actions)
-        self.task_cancel_all_btn = QPushButton("取消全部")
+        self.task_cancel_all_btn = MotionButton("取消全部")
         self.task_cancel_all_btn.setEnabled(False)
         self.task_cancel_all_btn.clicked.connect(self._cancel_all_tasks)
         task_layout.addWidget(self.task_cancel_all_btn)
@@ -570,36 +616,44 @@ class MainWindow(QMainWindow):
         prompt_tab = QWidget()
         pt_layout = QVBoxLayout(prompt_tab)
 
-        # 帧选择栏
+        # Current-frame selector and four compact, keyboard-accessible actions.
         frame_bar = QHBoxLayout()
+        frame_bar.setSpacing(6)
         frame_bar.addWidget(QLabel("当前帧:"))
         self.keyframe_combo = QComboBox()
+        self.keyframe_combo.setMinimumHeight(34)
+        self.keyframe_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.keyframe_combo.setMinimumContentsLength(12)
+        self.keyframe_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.keyframe_combo.currentIndexChanged.connect(self._on_keyframe_changed)
         frame_bar.addWidget(self.keyframe_combo, 1)
 
-        jump_mid_btn = QPushButton("跳至 180° 帧")
-        jump_mid_btn.setToolTip("快速跳转到序列中点帧添加第二个关键帧")
-        jump_mid_btn.clicked.connect(self._jump_to_opposite_frame)
-        jump_last_btn = QPushButton("跳至末帧")
-        jump_last_btn.clicked.connect(self._jump_to_last_frame)
-        frame_bar.addWidget(jump_mid_btn)
-        frame_bar.addWidget(jump_last_btn)
+        self.clear_box_btn = MotionButton(icon_name="clear_box")
+        self.undo_pt_btn = MotionButton(icon_name="undo_point")
+        self.clear_cur_btn = MotionButton(icon_name="clear_frame")
+        self.clear_all_btn = MotionButton(icon_name="clear_all")
+        for button, slot, object_name in (
+            (self.clear_box_btn, self._on_clear_box, "iconAction"),
+            (self.undo_pt_btn, self._on_undo_point, "iconAction"),
+            (self.clear_cur_btn, self._on_clear_current_frame, "iconAction"),
+            (self.clear_all_btn, self._on_clear_all_frames, "clearAllAction"),
+        ):
+            button.setObjectName(object_name)
+            button.setFixedSize(36, 34)
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            button.clicked.connect(slot)
+            frame_bar.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
         pt_layout.addLayout(frame_bar)
 
-        # 交互模式与标注控制栏
+        # Annotation modes keep their original exclusive semantics.
         tool_bar = QHBoxLayout()
-        self.mode_box_btn = QPushButton("框选模式 (Bounding Box)")
+        self.mode_box_btn = MotionButton("框选模式", icon_name="box")
+        self.mode_box_btn.setObjectName("boxModeBtn")
         self.mode_box_btn.setCheckable(True)
         self.mode_box_btn.setChecked(True)
-        self.mode_box_btn.setStyleSheet(
-            "QPushButton:checked { background-color: #2f74ff; border-color: #4c8bf5; color: #fff; font-weight: 600; }"
-        )
-
-        self.mode_point_btn = QPushButton("标点微调 (左前景 / 右背景)")
+        self.mode_point_btn = MotionButton("标点微调", icon_name="point")
+        self.mode_point_btn.setObjectName("pointModeBtn")
         self.mode_point_btn.setCheckable(True)
-        self.mode_point_btn.setStyleSheet(
-            "QPushButton:checked { background-color: #16a34a; border-color: #22c55e; color: #fff; font-weight: 600; }"
-        )
 
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
@@ -607,24 +661,9 @@ class MainWindow(QMainWindow):
         self.mode_group.addButton(self.mode_point_btn)
         self.mode_box_btn.clicked.connect(lambda: self._switch_prompt_mode(PromptCanvasWidget.MODE_BOX))
         self.mode_point_btn.clicked.connect(lambda: self._switch_prompt_mode(PromptCanvasWidget.MODE_POINT))
-
         tool_bar.addWidget(self.mode_box_btn)
         tool_bar.addWidget(self.mode_point_btn)
         tool_bar.addStretch(1)
-
-        clear_box_btn = QPushButton("清除当前框")
-        clear_box_btn.clicked.connect(self._on_clear_box)
-        undo_pt_btn = QPushButton("撤销标点")
-        undo_pt_btn.clicked.connect(self._on_undo_point)
-        clear_cur_btn = QPushButton("清空当前帧")
-        clear_cur_btn.clicked.connect(self._on_clear_current_frame)
-        clear_all_btn = QPushButton("清空全部帧")
-        clear_all_btn.clicked.connect(self._on_clear_all_frames)
-
-        tool_bar.addWidget(clear_box_btn)
-        tool_bar.addWidget(undo_pt_btn)
-        tool_bar.addWidget(clear_cur_btn)
-        tool_bar.addWidget(clear_all_btn)
         pt_layout.addLayout(tool_bar)
 
         self.prompt_canvas = PromptCanvasWidget()
@@ -633,15 +672,20 @@ class MainWindow(QMainWindow):
 
         self.prompt_hint_label = QLabel(
             "推荐用法：先用【框选模式】框住整个产品，再切到【标点微调】在黑色进气口等暗部补点（绿点）；"
-            "随后切到另一角度帧（如 180° 帧或末帧）同样标注，即可触发双向传播融合。"
+            "随后从当前帧列表选择另一角度并标注，即可触发双向传播融合。"
         )
         self.prompt_hint_label.setWordWrap(True)
-        self.prompt_hint_label.setStyleSheet("color: #8f9bb3; font-size: 12px;")
+        self.prompt_hint_label.setObjectName("mutedText")
         pt_layout.addWidget(self.prompt_hint_label)
 
         self.annotated_summary_label = QLabel("已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）")
-        self.annotated_summary_label.setStyleSheet("color: #38bdf8; font-weight: 600;")
-        pt_layout.addWidget(self.annotated_summary_label)
+        self.annotated_summary_label.setObjectName("accentText")
+        self.annotated_summary_label.setWordWrap(True)
+        self.annotated_summary_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.annotated_summary_label.setMaximumHeight(44)
+        prompt_footer = QHBoxLayout()
+        prompt_footer.addWidget(self.annotated_summary_label, 1)
+        pt_layout.addLayout(prompt_footer)
 
         self.tabs.addTab(prompt_tab, "1. 多关键帧 Box / 点标注")
 
@@ -652,6 +696,10 @@ class MainWindow(QMainWindow):
         # Tab 3: 360° 序列快速预览
         self.preview_360_widget = Preview360Widget()
         self.tabs.addTab(self.preview_360_widget, "3. 360° 旋转预览")
+
+        self._preview_footers = (prompt_footer, self.compare_widget.footer_layout, self.preview_360_widget.footer_layout)
+        self.tabs.currentChanged.connect(self._dock_settings_button)
+        self._dock_settings_button(self.tabs.currentIndex())
 
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(0, 0)
@@ -709,9 +757,10 @@ class MainWindow(QMainWindow):
 
     def _refresh_summary_label(self) -> None:
         if not self._keyframe_prompts:
-            self.annotated_summary_label.setText(
-                "已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）"
-            )
+            summary = ("Keyframes: none (defaults to the center of frame 1)" if self._applied_language == "en"
+                       else "已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）")
+            self.annotated_summary_label.setText(summary)
+            self.annotated_summary_label.setToolTip(summary)
             return
 
         parts = []
@@ -727,9 +776,9 @@ class MainWindow(QMainWindow):
             parts.append(f"第 {f_idx + 1} 帧({'+'.join(sub)})")
 
         tip = " [将触发双向融合]" if len(parts) >= 2 and self.bidir_cb.isChecked() else ""
-        self.annotated_summary_label.setText(
-            f"已标注 {len(parts)} 个关键帧：{' 、 '.join(parts)}{tip}"
-        )
+        summary = f"已标注 {len(parts)} 个关键帧：{' 、 '.join(parts)}{tip}"
+        self.annotated_summary_label.setText(summary)
+        self.annotated_summary_label.setToolTip(summary)
 
     def _load_sequence_preview(self, folder: str) -> None:
         self._loaded_files = capture_sequence(folder)
@@ -758,17 +807,6 @@ class MainWindow(QMainWindow):
         if 0 <= idx < len(self._image_paths):
             existing = self._keyframe_prompts.get(idx, KeyframePrompt())
             self.prompt_canvas.load_frame(self._image_paths[idx], existing)
-
-    def _jump_to_opposite_frame(self) -> None:
-        if not self._image_paths:
-            return
-        mid_idx = len(self._image_paths) // 2
-        self.keyframe_combo.setCurrentIndex(mid_idx)
-
-    def _jump_to_last_frame(self) -> None:
-        if not self._image_paths:
-            return
-        self.keyframe_combo.setCurrentIndex(len(self._image_paths) - 1)
 
     def _on_clear_box(self) -> None:
         self.prompt_canvas.clear_box()
