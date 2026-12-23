@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Deque, Dict, List, Optional, Tuple
 
 from config import ProcessConfig
+from core.restore import Replacement
 from core.file_manager import backup_name, scan_image_sequence
 
 GIB = 1024 ** 3
-ACTIVE = {"queued", "running", "cancelling"}
-TERMINAL = {"completed", "cancelled", "failed"}
+ACTIVE = {"queued", "running", "cancelling", "restoring"}
+TERMINAL = {"completed", "cancelled", "failed", "restored"}
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ class TaskRecord:
     logs: Deque[str] = field(default_factory=lambda: deque(maxlen=1000))
     error: str = ""
     results_valid: bool = True
+    replacements: Tuple[Replacement, ...] = ()
 
     @property
     def directory(self) -> str:
@@ -179,6 +181,12 @@ class TaskQueue:
                 previous.results_valid = False
         task.status = "running"
         task.stage = "正在启动"
+
+    def can_restore(self, task_id):
+        task = self.tasks.get(task_id)
+        return bool(task and task.status in {"completed", "failed", "cancelled"}
+                    and task.results_valid and task.backup_dir and task.replacements
+                    and not any(t.directory_key == task.directory_key for t in self.active()))
 
     def remove(self, task_id: int) -> bool:
         task = self.tasks.get(task_id)

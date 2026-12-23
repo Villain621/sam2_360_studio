@@ -4,14 +4,31 @@ from __future__ import annotations
 from datetime import datetime
 
 import torch
-from PySide6.QtCore import QObject, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QThread, QObject, QTimer, Qt, Signal, Slot
 
 from config import ProcessConfig
 from core.task_scheduler import ACTIVE, GPUStats, GIB, TaskQueue
 from core.worker import BatchProcessWorker
+from core.restore import restore_images
+
+
+class RestoreWorker(QThread):
+    def __init__(self, task, parent):
+        super().__init__(parent)
+        self.task_id = task.id
+        self.previous = task.status, task.stage, task.progress, task.error
+        self.args = task.directory, task.backup_dir, task.replacements
+        self.error = ""
+
+    def run(self):
+        try:
+            restore_images(*self.args)
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
 
 
 class BatchTaskManager(QObject):
+    restore_finished = Signal(int, str)
     task_changed = Signal(int)
     task_added = Signal(int)
     task_removed = Signal(int)
@@ -22,6 +39,7 @@ class BatchTaskManager(QObject):
         self.queue = TaskQueue()
         self.worker_factory = worker_factory
         self._workers = {}
+        self._restores = {}
         self.device = device or self._select_device()
         self._stats_provider = stats_provider or self._gpu_stats
         self._closing = False
@@ -148,6 +166,37 @@ class BatchTaskManager(QObject):
             if task.status == "running":
                 self.cancel(task.id)
 
+    def can_restore(self, task_id):
+        return not self._closing and task_id not in self._workers and self.queue.can_restore(task_id)
+
+    def restore(self, task_id):
+        if not self.can_restore(task_id):
+            raise ValueError("任务已变化或目录仍在使用，暂时不能还原")
+        task = self.tasks[task_id]
+        worker = RestoreWorker(task, self)
+        self._restores[task_id] = worker
+        task.status, task.stage, task.error = "restoring", "正在校验并还原原图…", ""
+        worker.finished.connect(self._restore_done, Qt.ConnectionType.QueuedConnection)
+        worker.start()
+        self._notify(task_id)
+
+    @Slot()
+    def _restore_done(self):
+        worker = self.sender()
+        task = self.tasks[worker.task_id]
+        self._restores.pop(task.id)
+        if worker.error:
+            task.status, task.stage, task.progress, task.error = worker.previous
+            self._log(task.id, "还原失败：" + worker.error)
+        else:
+            task.status, task.stage = "restored", f"已还原 {len(task.replacements)} 张原图"
+            task.results_valid = False
+            task.progress = 100
+            self._log(task.id, task.stage + "，备份保留于 " + task.backup_dir)
+        worker.deleteLater()
+        self._notify(task.id)
+        self.restore_finished.emit(task.id, worker.error)
+
     def remove(self, task_id):
         if task_id in self._workers:
             return
@@ -208,6 +257,9 @@ class BatchTaskManager(QObject):
         if not task:
             return
         worker = self._workers.pop(task.id)
+        task.replacements = tuple(getattr(worker, "replacements", ()))
+        if task.replacements:
+            task.backup_dir = worker.backup_dir
         if task.status in ACTIVE:
             task.status, task.stage = "failed", "工作线程异常退出"
             self._log(task.id, task.stage)

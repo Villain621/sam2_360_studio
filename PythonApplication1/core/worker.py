@@ -20,6 +20,7 @@ from core.image_processor import (
 from core.sam2_tracker import SAM2SequenceTracker
 from core.vitmatte_refiner import ViTMatteRefiner
 from core.task_scheduler import validate_sequence
+from core.restore import Replacement, digest
 
 class BatchProcessWorker(QThread):
    """后台批处理工作线程：负责备份、SAM 2 追踪、全局裁剪计算及覆盖写出。"""
@@ -33,6 +34,8 @@ class BatchProcessWorker(QThread):
        super().__init__(parent)
        self.config = config
        self.tracker = tracker
+       self.backup_dir = ""
+       self.replacements = []
        self.expected_files = expected_files
        self.device = device
        self._cancelled = False
@@ -61,6 +64,13 @@ class BatchProcessWorker(QThread):
            # 1. 原图无损备份（在覆写前强制完成）
            self.progress_signal.emit(3, "正在无损备份原图...")
            backup_dir = create_timestamp_backup(self.config.input_dir, image_paths, self.config.backup_template)
+           self.backup_dir = str(backup_dir)
+           originals = {}
+           for path in image_paths:
+               if self._cancelled:
+                   self.cancelled_signal.emit("任务已取消（原图未被修改）。")
+                   return
+               originals[path.name] = digest(backup_dir / path.name)
            self.log_signal.emit(f"原图已无损备份至: {backup_dir}")
            if self._cancelled:
                self.cancelled_signal.emit("任务已取消（原图未被修改）。")
@@ -175,7 +185,8 @@ class BatchProcessWorker(QThread):
                if self._cancelled:
                    self.cancelled_signal.emit(f"任务中途取消。已备份的完整原图位于: {backup_dir}")
                    return
-               save_image_rgb(final_img, img_path, jpeg_quality=self.config.jpeg_quality)
+               output = save_image_rgb(final_img, img_path, jpeg_quality=self.config.jpeg_quality)
+               self.replacements.append(Replacement(img_path.name, originals[img_path.name], output))
                processed_paths.append(str(img_path))
                pct = 72 + int(((idx + 1) / total) * 28)
                self.progress_signal.emit(pct, f"边缘精修、合成并写入 ({idx + 1}/{total})")

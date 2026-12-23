@@ -1,11 +1,13 @@
 import os
 import re
 import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import List
 import numpy as np
 from PIL import Image, ImageOps
+from core.restore import digest
 from config import DEFAULT_BACKUP_TEMPLATE, SUPPORTED_EXTENSIONS
 
 def natural_sort_key(path: Path):
@@ -79,11 +81,10 @@ def load_image_rgb(path: Path) -> np.ndarray:
                img = img.convert("RGB")
        return np.array(img, dtype=np.uint8)
 
-def save_image_rgb(rgb: np.ndarray, path: Path, jpeg_quality: int = 96) -> None:
+def save_image_rgb(rgb: np.ndarray, path: Path, jpeg_quality: int = 96) -> bytes:
    """原子化安全覆写原路径图片，保持原始格式并支持中文路径。"""
    pil_img = Image.fromarray(rgb, mode="RGB")
    ext = path.suffix.lower()
-   tmp_path = path.with_name(f".__tmp_{path.name}")
    save_kwargs = {}
    if ext in (".jpg", ".jpeg"):
        save_kwargs = {"quality": jpeg_quality, "subsampling": 0}
@@ -91,8 +92,16 @@ def save_image_rgb(rgb: np.ndarray, path: Path, jpeg_quality: int = 96) -> None:
        save_kwargs = {"compress_level": 4}
    elif ext == ".webp":
        save_kwargs = {"quality": jpeg_quality, "method": 4}
-   pil_img.save(tmp_path, **save_kwargs)
-   os.replace(tmp_path, path)
+   # Never reuse a user-provided filename for a temporary output.
+   with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
+       tmp_path = Path(tmp.name)
+   try:
+       pil_img.save(tmp_path, format=Image.registered_extensions()[ext], **save_kwargs)
+       output_digest = digest(tmp_path)
+       os.replace(tmp_path, path)
+       return output_digest
+   finally:
+       tmp_path.unlink(missing_ok=True)
 
 
 

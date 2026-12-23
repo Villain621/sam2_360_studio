@@ -99,6 +99,7 @@ class MainWindow(QMainWindow):
         self._committed_settings = {}
         self.settings_dialog = SettingsDialog(self)
         self._build_ui()
+        self._manager.restore_finished.connect(self._restore_finished)
         self._manager.task_added.connect(self._add_task_row)
         self._manager.task_changed.connect(self._update_task_row)
         self._manager.task_removed.connect(self._remove_task_row)
@@ -599,7 +600,13 @@ class MainWindow(QMainWindow):
         self.task_cancel_all_btn = MotionButton("取消全部")
         self.task_cancel_all_btn.setEnabled(False)
         self.task_cancel_all_btn.clicked.connect(self._cancel_all_tasks)
-        task_layout.addWidget(self.task_cancel_all_btn)
+        restore_row = QHBoxLayout()
+        self.restore_btn = MotionButton("还原原图")
+        self.restore_btn.setEnabled(False)
+        self.restore_btn.clicked.connect(self._restore_selected_task)
+        restore_row.addWidget(self.restore_btn)
+        restore_row.addWidget(self.task_cancel_all_btn)
+        task_layout.addLayout(restore_row)
         left_layout.addWidget(self.task_group)
 
         # 5. Selected task's log (or general log if no task is selected).
@@ -930,9 +937,9 @@ class MainWindow(QMainWindow):
                 item.setText(0, f"#{task_id} {names[task_id]}")
 
     def _task_status_text(self, status):
-        zh = {"queued": "排队", "running": "处理中", "cancelling": "停止中",
+        zh = {"restoring": "还原中", "restored": "已还原", "queued": "排队", "running": "处理中", "cancelling": "停止中",
               "completed": "完成", "cancelled": "已取消", "failed": "失败"}
-        en = {"queued": "Queued", "running": "Running", "cancelling": "Cancelling",
+        en = {"restoring": "Restoring", "restored": "Restored", "queued": "Queued", "running": "Running", "cancelling": "Cancelling",
               "completed": "Done", "cancelled": "Cancelled", "failed": "Failed"}
         return (en if self._applied_language == "en" else zh).get(status, status)
 
@@ -991,6 +998,7 @@ class MainWindow(QMainWindow):
                 stage = task.error
         self.task_stage_label.setText(stage)
         self.task_stage_label.setToolTip(stage)
+        self.restore_btn.setEnabled(self._manager.can_restore(self._selected_task_id()))
         self.task_view_btn.setEnabled(bool(task and task.status == "completed" and task.results_valid))
         self.task_cancel_btn.setEnabled(bool(task and task.status in {"queued", "running"}))
         self.task_remove_btn.setEnabled(bool(task and task.status in TERMINAL))
@@ -998,12 +1006,18 @@ class MainWindow(QMainWindow):
 
     def _refresh_queue_summary(self):
         running = self._manager.running_count
+        restoring = sum(t.status == "restoring" for t in self._manager.tasks.values())
         pending = sum(t.status == "queued" for t in self._manager.tasks.values())
         english = self._applied_language == "en"
         summary = f"{running} running · {pending} queued" if english else f"运行 {running} 个 · 排队 {pending} 个"
+        if restoring:
+            summary += f" · {restoring} restoring" if english else f" · 还原中 {restoring} 个"
         self.status_label.setText(summary + "\n" + self._manager.device_summary())
         self.busy_indicator.set_running(self._manager.has_active_tasks)
-        self.task_cancel_all_btn.setEnabled(self._manager.has_active_tasks and not self._closing_tasks)
+        self.restore_btn.setEnabled(self._manager.can_restore(self._selected_task_id()))
+        self.task_cancel_all_btn.setEnabled(not self._closing_tasks and any(
+            t.status in {"queued", "running"} for t in self._manager.tasks.values()
+        ))
         if self._closing_tasks and not self._manager.has_active_tasks:
             QTimer.singleShot(0, self.close)
 
@@ -1015,6 +1029,9 @@ class MainWindow(QMainWindow):
         self.task_view_btn.setText("View Results" if english else "查看结果")
         self.task_cancel_btn.setText("Cancel Task" if english else "取消任务")
         self.task_remove_btn.setText("Clear Record" if english else "清除记录")
+        self.restore_btn.setText("Restore Originals" if english else "还原原图")
+        self.restore_btn.setToolTip("Undo this task using its original backup" if english
+                                    else "使用本次任务的备份还原已覆盖的图片")
         self.task_cancel_all_btn.setText("Cancel All" if english else "取消全部")
         for task_id in list(self._task_rows):
             self._update_task_row(task_id)
@@ -1031,6 +1048,58 @@ class MainWindow(QMainWindow):
             return
         if QMessageBox.question(self, "取消全部任务", "停止全部运行和排队中的任务？运行中的任务可能已写入部分图片，原图已备份。") == QMessageBox.StandardButton.Yes:
             self._manager.cancel_all()
+
+    def _restore_selected_task(self):
+        task = self._selected_task()
+        if not task or not self._manager.can_restore(task.id):
+            return
+        english = self._applied_language == "en"
+        title = "Restore Originals" if english else "还原原图"
+        count = len(task.replacements)
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText((f"Undo task #{task.id} and replace {count} images with their originals?"
+                     if english else f"撤销任务 #{task.id}，将已覆盖的 {count} 张图片还原到处理前？")
+                    + "\n" + task.directory)
+        box.setInformativeText(("Backup will be kept. Current results will be overwritten."
+                                if english else "将覆盖本次处理结果，原图备份会保留。")
+                               + "\n" + task.backup_dir)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._manager.restore(task.id)
+        except Exception as exc:
+            QMessageBox.warning(self, title, str(exc))
+            return
+        if self._viewed_task_id == task.id:
+            self.compare_widget.load_results("", [])
+            self.preview_360_widget.load_sequence([])
+            self._viewed_task_id = None
+
+    def _restore_finished(self, task_id, error):
+        task = self._manager.tasks.get(task_id)
+        if not task or self._closing_tasks:
+            return
+        if error:
+            QMessageBox.warning(self, "Restore failed" if self._applied_language == "en"
+                               else "还原失败", error)
+            return
+        if Path(self.input_dir_edit.text()) == Path(task.directory):
+            try:
+                # Preserve new annotations only when made on the original sequence.
+                if self._loaded_files == task.files and capture_sequence(task.directory) == task.files:
+                    self._on_keyframe_changed(self.keyframe_combo.currentIndex())
+                else:
+                    self._load_sequence_preview(task.directory)
+                if self._viewed_task_id is None:
+                    self.tabs.setCurrentIndex(0)
+            except Exception as exc:
+                self._loaded_files = ()
+                QMessageBox.warning(self, "原图已还原，请重新加载目录", str(exc))
 
     def _remove_selected_task(self):
         task_id = self._selected_task_id()
@@ -1058,6 +1127,11 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         if self._closing_tasks:
+            return
+        if any(t.status == "restoring" for t in self._manager.tasks.values()):
+            QMessageBox.information(self, "Restore" if self._applied_language == "en" else "还原原图",
+                                    "Please wait for restoration to finish." if self._applied_language == "en"
+                                    else "正在还原原图，请完成后再关闭窗口。")
             return
         answer = QMessageBox.question(self, "仍有任务运行", "取消所有任务并在安全停止后关闭？原图备份将保留。")
         if answer == QMessageBox.StandardButton.Yes:

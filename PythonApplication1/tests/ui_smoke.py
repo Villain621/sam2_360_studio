@@ -12,6 +12,8 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 # UI smoke test doesn't initialise torch, SAM2 or model weights.
 class FakeTaskManager(QObject):
+    restore_finished = Signal(int, str)
+    def can_restore(self, task_id): return False
     task_added=Signal(int); task_changed=Signal(int); task_removed=Signal(int); queue_changed=Signal()
     def __init__(self,parent=None):
         super().__init__(parent)
