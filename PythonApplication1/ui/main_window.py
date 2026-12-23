@@ -6,6 +6,13 @@ import sys
 import sqlite3
 from typing import Dict, List, Optional
 
+# VS "Run Current File" starts in ui/, one level below config.py.
+# Delegate to the same entry point as F5 so Qt is initialized only once.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from main import main
+    sys.exit(main())
+
 from PySide6.QtCore import QStandardPaths, QSettings, Qt, QTimer, QVariantAnimation, QEasingCurve
 from PySide6.QtWidgets import (
     QApplication,
