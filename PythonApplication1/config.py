@@ -18,6 +18,8 @@ LOCAL_CFG_MAP: Dict[str, str] = {
     "tiny": "configs/sam2.1/sam2.1_hiera_t.yaml",
 }
 
+DEFAULT_BACKUP_TEMPLATE = "backup_original_{date}_{time}"
+
 SUPPORTED_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
 
 
@@ -74,7 +76,4 @@ class ProcessConfig:
     target_height: int = 1600
     margin_ratio: float = 0.08          # 四周留白比例（0.08 = 8%）
     jpeg_quality: int = 96              # 若原图为 JPG 时的保存质量
-
-
-
-
+    backup_template: str = DEFAULT_BACKUP_TEMPLATE

@@ -1,4 +1,7 @@
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import QLabel, QLineEdit
+from config import DEFAULT_BACKUP_TEMPLATE
+from core.file_manager import backup_name
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QTabWidget, QVBoxLayout, QWidget
 from ui.effects import MotionButton
 
@@ -41,6 +44,18 @@ class SettingsDialog(QDialog):
         self.motion_checkbox.setChecked(True)
         self.motion_checkbox.toggled.connect(self.motion_changed.emit)
         self.general_layout.addRow(self.motion_checkbox)
+        self.backup_dir = ""
+        self.english = False
+        self.backup_edit = QLineEdit(DEFAULT_BACKUP_TEMPLATE)
+        self.backup_edit.setClearButtonEnabled(True)
+        self.backup_hint = QLabel()
+        self.backup_preview = QLabel()
+        for label in (self.backup_hint, self.backup_preview):
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+        self.general_layout.addRow("备份命名模板:", self.backup_edit)
+        self.general_layout.addRow(self.backup_hint)
+        self.general_layout.addRow(self.backup_preview)
         self.tabs.addTab(self.general_page, "常规")
 
         self.model_page = QWidget()
@@ -65,8 +80,41 @@ class SettingsDialog(QDialog):
         self.action_row.addWidget(self.cancel_button)
         layout.addLayout(self.action_row)
 
+        self.backup_edit.textChanged.connect(self.refresh_backup_preview)
+        self.set_language("zh-CN")
+
+    def set_backup_dir(self, folder):
+        self.backup_dir = folder
+        self.refresh_backup_preview()
+
+    def refresh_backup_preview(self):
+        try:
+            name = backup_name(self.backup_dir or "ITEM-10001/spin", self.backup_edit.text())
+            if self.backup_dir:
+                prefix = "Preview: " if self.english else "预览："
+            else:
+                prefix = "Example: " if self.english else "示例："
+            self.backup_preview.setText(prefix + name)
+            valid = True
+        except ValueError as exc:
+            self.backup_preview.setText("Invalid name or placeholder" if self.english else str(exc))
+            valid = False
+        self.apply_button.setEnabled(valid)
+        self.save_button.setEnabled(valid)
+
     def set_language(self, language: str) -> None:
         english = language == "en"
+        self.english = english
+        self.general_layout.labelForField(self.backup_edit).setText(
+            "Backup name template:" if english else "备份命名模板:"
+        )
+        self.backup_hint.setText(
+            "{folder} folder · {parent} parent · {date} YYYYMMDD · {time} HHMMSS (at backup). "
+            "Duplicates get _2, _3, …" if english else
+            "{folder} 当前目录 · {parent} 上级目录 · {date} 日期 · {time} 时间（以备份时为准）。"
+            "重名自动追加 _2、_3 等序号。"
+        )
+        self.refresh_backup_preview()
         self.motion_checkbox.setText("Enable UI animation" if english else "启用界面动效")
         self.apply_button.setText("Apply" if english else "应用")
         self.save_button.setText("Save" if english else "保存")

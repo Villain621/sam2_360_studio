@@ -77,7 +77,29 @@ with tempfile.TemporaryDirectory() as tmp:
     assert w._applied_motion
     w.settings_btn.click(); app.processEvents()
     w.settings_dialog.motion_checkbox.setChecked(False)
-    w._save_preferences(); app.processEvents()
+    dialog = w.settings_dialog
+    dialog.backup_edit.setText("{bad}")
+    assert not dialog.save_button.isEnabled() and not dialog.apply_button.isEnabled()
+    dialog.backup_edit.setText("{parent}_backup_{folder}")
+    assert dialog.save_button.isEnabled()
+    assert Path(tmp).name + "_backup_images" in dialog.backup_preview.text()
+    dialog.save_button.click(); app.processEvents()
+    assert w._settings.value("backup_template") == "{parent}_backup_{folder}"
+    w.settings_btn.click()
+    dialog.backup_edit.setText("temporary")
+    dialog.cancel_button.click()
+    assert dialog.backup_edit.text() == "{parent}_backup_{folder}"
+    from core.task_scheduler import TaskRecord
+    from config import ProcessConfig
+    for i in (1, 2):
+        cfg = ProcessConfig(str(Path(tmp) / f"ITEM-{i}" / "spin"))
+        w._manager.tasks[i] = TaskRecord(i, cfg, (), 0)
+        w._add_task_row(i)
+    assert w._task_rows[1].text(0) == "#1 ITEM-1 / spin"
+    assert w._task_rows[2].text(0) == "#2 ITEM-2 / spin"
+    del w._manager.tasks[2]
+    w._remove_task_row(2)
+    assert w._task_rows[1].text(0) == "#1 spin"
     assert not w._settings.value("motion_enabled", True, type=bool)
     w._apply_motion(True)
     # Check animation interpolation deterministically, independent of mouse

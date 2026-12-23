@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import List
 import numpy as np
 from PIL import Image, ImageOps
-from config import SUPPORTED_EXTENSIONS
+from config import DEFAULT_BACKUP_TEMPLATE, SUPPORTED_EXTENSIONS
 
 def natural_sort_key(path: Path):
    """自然排序键：确保 frame_2.png 排在 frame_10.png 之前。"""
@@ -25,18 +25,45 @@ def scan_image_sequence(folder: str) -> List[Path]:
    files.sort(key=natural_sort_key)
    return files
 
-def create_timestamp_backup(input_dir: str, image_paths: List[Path]) -> Path:
-   """
-   在原目录下创建 backup_original_YYYYMMDD_HHMMSS 文件夹，
-   使用 shutil.copy2 无损备份所有原图及元数据。
-   """
-   timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-   backup_dir = Path(input_dir) / f"backup_original_{timestamp}"
-   backup_dir.mkdir(parents=True, exist_ok=False)
-   for src in image_paths:
-       dst = backup_dir / src.name
-       shutil.copy2(src, dst)
-   return backup_dir
+def backup_name(input_dir, template=DEFAULT_BACKUP_TEMPLATE, now=None):
+    """Expand only known tokens and produce a single portable directory name."""
+    root = Path(input_dir)
+    now = now or datetime.now()
+    values = {
+        "folder": root.name or "root",
+        "parent": root.parent.name or "root",
+        "date": now.strftime("%Y%m%d"),
+        "time": now.strftime("%H%M%S"),
+    }
+    tokens = re.compile(r"\{(folder|parent|date|time)\}")
+    if re.search(r"[{}]", tokens.sub("", template)):
+        raise ValueError("未知变量或花括号不匹配")
+    name = tokens.sub(lambda m: values[m[1]], template)
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(". ")
+    if not name:
+        raise ValueError("备份名称不能为空或仅含点号")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$",
+                    name.split(".")[0].rstrip(), re.I):
+        name = "_" + name
+    # Leave space for collision suffixes on Windows and byte-limited filesystems.
+    return name.encode("utf-8")[:230].decode("utf-8", "ignore").rstrip(". ")
+
+
+def create_timestamp_backup(input_dir: str, image_paths: List[Path],
+                            template: str = DEFAULT_BACKUP_TEMPLATE) -> Path:
+    base = backup_name(input_dir, template)
+    number = 1
+    while True:
+        backup_dir = Path(input_dir) / (base if number == 1 else f"{base}_{number}")
+        try:
+            backup_dir.mkdir(exist_ok=False)
+            break
+        except FileExistsError:
+            number += 1
+    for src in image_paths:
+        shutil.copy2(src, backup_dir / src.name)
+    return backup_dir
+
 
 def load_image_rgb(path: Path) -> np.ndarray:
    """支持中文路径并自动修正 EXIF 旋转，返回 uint8 RGB 数组 (H, W, 3)。"""

@@ -32,9 +32,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import KeyframePrompt, LOCAL_CFG_MAP, ProcessConfig, SAM2_HF_MODELS
+from config import DEFAULT_BACKUP_TEMPLATE, KeyframePrompt, LOCAL_CFG_MAP, ProcessConfig, SAM2_HF_MODELS
 from core.task_manager import BatchTaskManager
-from core.task_scheduler import ACTIVE, TERMINAL, capture_sequence
+from core.task_scheduler import ACTIVE, TERMINAL, capture_sequence, task_display_names
 from ui.compare_widget import CompareSliderWidget
 from ui.effects import FlowBackdrop, MotionButton
 from ui.preview_360_widget import Preview360Widget
@@ -131,6 +131,7 @@ class MainWindow(QMainWindow):
         self._committed_settings = self._collect_settings_snapshot()
 
     def show_settings(self) -> None:
+        self.settings_dialog.refresh_backup_preview()
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
@@ -140,6 +141,7 @@ class MainWindow(QMainWindow):
             "language": self._applied_language,
             "theme": self._applied_theme,
             "motion_enabled": self._applied_motion,
+            "backup_template": self.settings_dialog.backup_edit.text(),
             "model_id": self.model_combo.currentData(),
             "local_checkpoint": self.local_ckpt_edit.text().strip(),
             "infer_max_size": self.infer_size_spin.value(),
@@ -154,6 +156,7 @@ class MainWindow(QMainWindow):
         }
 
     def _apply_settings_snapshot(self, snapshot: dict) -> None:
+        self.settings_dialog.backup_edit.setText(snapshot.get("backup_template", DEFAULT_BACKUP_TEMPLATE))
         motion = bool(snapshot.get("motion_enabled", True))
         self.settings_dialog.motion_checkbox.blockSignals(True)
         self.settings_dialog.motion_checkbox.setChecked(motion)
@@ -183,6 +186,7 @@ class MainWindow(QMainWindow):
         snapshot = {
             "language": language,
             "theme": theme,
+            "backup_template": self._settings.value("backup_template", DEFAULT_BACKUP_TEMPLATE),
             "motion_enabled": self._settings.value("motion_enabled", True, type=bool),
             "model_id": self._settings.value("model_id", self.model_combo.currentData()),
             "local_checkpoint": self._settings.value("local_checkpoint", ""),
@@ -276,7 +280,7 @@ class MainWindow(QMainWindow):
             "1. 序列目录（覆盖前自动无损备份）": "1. Sequence Folder (Automatic Backup Before Overwrite)",
             "选择 360° 产品序列图片目录...": "Select the 360° product image sequence folder...",
             "选择目录": "Browse",
-            "未加载序列（将自动创建 backup_original_时间戳 备份）": "No sequence loaded (a timestamped original backup will be created)",
+            "未加载序列（处理前自动备份原图）": "No sequence loaded (originals are backed up before processing)",
             "2. SAM 2 序列追踪模型": "2. SAM 2 Sequence Tracking Model",
             "预设模型:": "Preset model:",
             "留空时使用随程序打包的模型权重": "Leave blank to use the bundled model weights",
@@ -284,7 +288,7 @@ class MainWindow(QMainWindow):
             "本地权重:": "Local weights:",
             "推理长边上限:": "Maximum inference dimension:",
             "启用正反向双向传播与融合（推荐标注 ≥2 个关键帧）": "Enable forward/backward propagation and fusion (2+ keyframes recommended)",
-            "开启显存卸载 (Offload to CPU, 推荐 8~12GB 显卡)": "Offload video to CPU (recommended for 8–12 GB GPUs)",
+            "将视频帧卸载到 CPU（低显存推荐）": "Offload video to CPU (recommended for low VRAM)",
             "3. 边缘与 360° 全局居中裁剪": "3. Edges & Global 360° Centered Crop",
             "启用 1px 极轻微抗锯齿（保留锐利硬边缘）": "Enable subtle 1 px anti-aliasing (preserve sharp edges)",
             "抗锯齿 Sigma:": "Anti-aliasing sigma:",
@@ -389,6 +393,7 @@ class MainWindow(QMainWindow):
         )
         self.compare_widget.set_language(language)
         self.preview_360_widget.set_language(language)
+        self.settings_dialog.set_language(language)
         self.prompt_canvas.set_language(language)
         self._translate_annotation_controls(language)
         self._refresh_summary_label()
@@ -448,6 +453,7 @@ class MainWindow(QMainWindow):
         path_row = QHBoxLayout()
         self.input_dir_edit = QLineEdit()
         self.input_dir_edit.setReadOnly(True)
+        self.input_dir_edit.textChanged.connect(self.settings_dialog.set_backup_dir)
         self.input_dir_edit.setPlaceholderText("选择 360° 产品序列图片目录...")
         self.browse_btn = MotionButton("选择目录")
         self.browse_btn.clicked.connect(self._choose_input_dir)
@@ -455,7 +461,7 @@ class MainWindow(QMainWindow):
         path_row.addWidget(self.browse_btn)
         dir_layout.addLayout(path_row)
 
-        self.seq_info_label = QLabel("未加载序列（将自动创建 backup_original_时间戳 备份）")
+        self.seq_info_label = QLabel("未加载序列（处理前自动备份原图）")
         self.seq_info_label.setObjectName("mutedText")
         self.seq_info_label.setWordWrap(True)
         dir_layout.addWidget(self.seq_info_label)
@@ -491,7 +497,7 @@ class MainWindow(QMainWindow):
         self.bidir_cb.setChecked(True)
         model_form.addRow(self.bidir_cb)
 
-        self.offload_cb = QCheckBox("开启显存卸载 (Offload to CPU, 推荐 8~12GB 显卡)")
+        self.offload_cb = QCheckBox("将视频帧卸载到 CPU（低显存推荐）")
         self.offload_cb.setChecked(True)
         model_form.addRow(self.offload_cb)
         self.settings_dialog.model_layout.addWidget(model_group)
@@ -877,6 +883,7 @@ class MainWindow(QMainWindow):
             return
         cfg = ProcessConfig(
             input_dir=input_dir,
+            backup_template=self.settings_dialog.backup_edit.text(),
             model_id=self.model_combo.currentData(),
             local_checkpoint=local_ckpt,
             local_model_cfg=self._infer_local_cfg(local_ckpt) if local_ckpt else "",
@@ -911,9 +918,16 @@ class MainWindow(QMainWindow):
         item.setData(0, Qt.ItemDataRole.UserRole, task_id)
         self._task_rows[task_id] = item
         self.task_tree.addTopLevelItem(item)
+        self._refresh_task_names()
         self._update_task_row(task_id)
         self.task_tree.setCurrentItem(item)
         self._refresh_queue_summary()
+
+    def _refresh_task_names(self):
+        names = task_display_names(self._manager.tasks.values())
+        for task_id, item in self._task_rows.items():
+            if task_id in names:
+                item.setText(0, f"#{task_id} {names[task_id]}")
 
     def _task_status_text(self, status):
         zh = {"queued": "排队", "running": "处理中", "cancelling": "停止中",
@@ -927,7 +941,6 @@ class MainWindow(QMainWindow):
         item = self._task_rows.get(task_id)
         if task is None or item is None:
             return
-        item.setText(0, f"#{task.id} {task.name}")
         item.setText(1, self._task_status_text(task.status))
         item.setText(2, f"{task.progress}%")
         item.setToolTip(0, task.directory)
@@ -947,6 +960,7 @@ class MainWindow(QMainWindow):
         item = self._task_rows.pop(task_id, None)
         if item is not None:
             self.task_tree.takeTopLevelItem(self.task_tree.indexOfTopLevelItem(item))
+            self._refresh_task_names()
         self._refresh_selected_task()
 
     def _on_task_selected(self, *_):

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Deque, Dict, List, Optional, Tuple
 
 from config import ProcessConfig
-from core.file_manager import scan_image_sequence
+from core.file_manager import backup_name, scan_image_sequence
 
 GIB = 1024 ** 3
 ACTIVE = {"queued", "running", "cancelling"}
@@ -101,6 +101,26 @@ class GPUStats:
         return max(1 * GIB, int(self.total * 0.12))
 
 
+def task_display_names(tasks):
+    """Shortest unique suffix per distinct path. Task IDs distinguish reruns."""
+    paths = {task.id: Path(task.directory) for task in tasks}
+    parts = {path: path.parts for path in set(paths.values())}
+    counts = {}
+    for components in parts.values():
+        for depth in range(1, len(components) + 1):
+            key = tuple(c.casefold() for c in components[-depth:])
+            counts[key] = counts.get(key, 0) + 1
+    names = {}
+    for task_id, path in paths.items():
+        components = parts[path]
+        for depth in range(1, len(components) + 1):
+            suffix = components[-depth:]
+            if counts[tuple(c.casefold() for c in suffix)] == 1:
+                break
+        names[task_id] = " / ".join(suffix)
+    return names
+
+
 class TaskQueue:
     def __init__(self):
         self.tasks: Dict[int, TaskRecord] = {}
@@ -110,6 +130,7 @@ class TaskQueue:
     def submit(self, config: ProcessConfig, expected: Optional[Tuple[FileSnapshot, ...]] = None) -> TaskRecord:
         snapshot = copy.deepcopy(config)
         snapshot.input_dir = os.path.realpath(snapshot.input_dir)
+        backup_name(snapshot.input_dir, snapshot.backup_template)
         files = capture_sequence(snapshot.input_dir)
         if not files:
             raise ValueError("输入目录中没有可处理的图片。")
@@ -145,11 +166,11 @@ class TaskQueue:
         need = pending.gpu_bytes
         if committed + need + stats.headroom <= stats.capacity:
             return pending, "显存保护：使用串行模式" if self.serial_after_oom else ""
-        # A small card may never satisfy a conservative estimate. Admit a lone
-        # task only when the card is mostly free, never co-run oversized tasks.
-        if not running and need + stats.headroom > stats.total and stats.capacity >= max(int(stats.total * 0.8), stats.total - GIB):
-            return pending, "该任务估算显存超过安全预算，独占 GPU 执行；实际仍可能显存不足"
-        return None, "等待显存释放（预计任务需 %.1f GiB）" % (need / GIB)
+        # Estimates gate concurrency only. Never indefinitely queue the first
+        # worker over a prediction, even when desktop apps use part of a 4 GiB GPU.
+        if not running:
+            return pending, "估算超出可用预算，本程序独占 GPU 运行一个任务，仍可能显存不足"
+        return None, "等待当前 GPU 任务结束或显存释放"
 
     def mark_started(self, task: TaskRecord) -> None:
         # Older results in the same directory reference mutable output paths.

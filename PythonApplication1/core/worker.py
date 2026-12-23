@@ -60,7 +60,7 @@ class BatchProcessWorker(QThread):
            self.log_signal.emit(f"共扫描到 {total} 张序列图片，开始执行批处理管线...")
            # 1. 原图无损备份（在覆写前强制完成）
            self.progress_signal.emit(3, "正在无损备份原图...")
-           backup_dir = create_timestamp_backup(self.config.input_dir, image_paths)
+           backup_dir = create_timestamp_backup(self.config.input_dir, image_paths, self.config.backup_template)
            self.log_signal.emit(f"原图已无损备份至: {backup_dir}")
            if self._cancelled:
                self.cancelled_signal.emit("任务已取消（原图未被修改）。")
