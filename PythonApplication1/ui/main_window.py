@@ -2,10 +2,9 @@ from datetime import datetime
 from collections import deque
 from pathlib import Path
 import sys
-import sqlite3
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import QStandardPaths, QSettings, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, QSettings, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -15,6 +14,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -37,12 +37,37 @@ from config import DEFAULT_BACKUP_TEMPLATE, KeyframePrompt, LOCAL_CFG_MAP, Proce
 from core.task_manager import BatchTaskManager
 from core.task_scheduler import ACTIVE, TERMINAL, capture_sequence, task_display_names
 from ui.compare_widget import CompareSliderWidget
-from ui.history_dialog import HistoryDialog
 from ui.effects import FlowBackdrop, MotionButton
+from ui.frame_dial import FrameDial
 from ui.preview_360_widget import Preview360Widget
 from ui.prompt_canvas import PromptCanvasWidget
+from ui.restore_dialog import RestoreDialog
 from ui.settings_dialog import SettingsDialog
 from ui.styles import DARK_STYLESHEET, LIGHT_STYLESHEET
+
+
+class _LeftSlidePanel(QWidget):
+    """Clips its content while sliding off the left edge instead of squishing widgets."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.content = QWidget(self)
+        self._slide_width = None
+
+    def set_slide_width(self, width: Optional[int]) -> None:
+        self._slide_width = width
+        self._sync_content()
+
+    def _sync_content(self) -> None:
+        h = self.height()
+        if self._slide_width is not None:
+            self.content.setGeometry(self.width() - self._slide_width, 0, self._slide_width, h)
+        else:
+            self.content.setGeometry(0, 0, self.width(), h)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_content()
 
 
 class BusyIndicator(QWidget):
@@ -52,7 +77,7 @@ class BusyIndicator(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._rotate)
-        self.setFixedSize(28, 28)
+        self.setFixedSize(20, 20)
         self.hide()
 
     def set_running(self, running: bool) -> None:
@@ -71,10 +96,10 @@ class BusyIndicator(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.translate(self.rect().center())
         painter.rotate(self._angle)
-        pen = QPen(self.palette().highlight().color(), 3)
+        pen = QPen(self.palette().highlight().color(), 2.2)
         pen.setCapStyle(Qt.RoundCap)
         painter.setPen(pen)
-        painter.drawArc(-9, -9, 18, 18, 0, 250 * 16)
+        painter.drawArc(-6, -6, 12, 12, 0, 250 * 16)
 
 
 class MainWindow(QMainWindow):
@@ -86,21 +111,12 @@ class MainWindow(QMainWindow):
         self._image_paths: List[Path] = []
         self._keyframe_prompts: Dict[int, KeyframePrompt] = {}
         self._loaded_files = ()
-        data = QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation)
-        history_path = Path(data) / "SAM2 360 Studio" / "history.sqlite3"
-        try:
-            if not data:
-                raise OSError("无法定位本地应用数据目录")
-            self._manager = BatchTaskManager(self, history_path=history_path)
-        except (OSError, sqlite3.Error) as exc:
-            self._manager = BatchTaskManager(self)
-            reason = str(exc)
-            QTimer.singleShot(0, lambda: self._history_error(
-                ("Only this session will be available. " if self._applied_language == "en"
-                 else "本次仅能使用临时记录，退出后不保留。") + reason
-            ))
-        self._manager.history_error.connect(self._history_error)
+        self._manager = BatchTaskManager(self)
         self._task_rows = {}
+        self._auto_remove_cancelled = set()
+        self._keep_preview_on_remove = set()
+        self._saved_left_width = 400
+        self._sidebar_collapsed = False
         self._general_logs = deque(maxlen=1000)
         self._shown_logs = None
         self._viewed_task_id = None
@@ -109,6 +125,7 @@ class MainWindow(QMainWindow):
         self._applied_language = "zh-CN"
         self._applied_theme = "dark"
         self._applied_motion = True
+        self._log_drawer_height = 200
         self._committed_language = "zh-CN"
         self._committed_theme = "dark"
         self._committed_settings = {}
@@ -130,6 +147,8 @@ class MainWindow(QMainWindow):
             self.settings_dialog.theme_combo
         ).setText("界面主题:")
         self._restore_preferences()
+        self._refresh_queue_summary()
+        self._refresh_selected_log()
         self.settings_dialog.language_changed.connect(self._set_language)
         self.settings_dialog.theme_changed.connect(self._set_theme)
         self.settings_dialog.motion_changed.connect(self._apply_motion)
@@ -246,6 +265,7 @@ class MainWindow(QMainWindow):
         self.compare_widget.set_theme(theme)
         self.preview_360_widget.set_theme(theme)
         self.prompt_canvas.set_theme(theme)
+        self.frame_dial.set_theme(theme)
         self.centralWidget().set_theme(theme)
         for button in self.findChildren(MotionButton):
             button.set_theme(theme)
@@ -253,8 +273,18 @@ class MainWindow(QMainWindow):
     def _apply_motion(self, enabled: bool) -> None:
         self._applied_motion = bool(enabled)
         self.centralWidget().set_motion_enabled(enabled)
+        self.frame_dial.set_motion_enabled(enabled)
+        self.compare_widget.set_motion_enabled(enabled)
         for button in self.findChildren(MotionButton):
             button.set_motion_enabled(enabled)
+        if not self._applied_motion and hasattr(self, "_drawer_anim"):
+            self._drawer_anim.stop()
+            opened = self.log_btn.isChecked()
+            self.log_drawer.setMaximumHeight(self._log_drawer_height if opened else 0)
+            self.log_drawer.setVisible(opened)
+        if not self._applied_motion and hasattr(self, "_sidebar_anim"):
+            self._sidebar_anim.stop()
+            self._finish_sidebar_anim()
 
     def _apply_preferences(self) -> None:
         self._committed_language = self._applied_language
@@ -313,7 +343,8 @@ class MainWindow(QMainWindow):
             "目标尺寸:": "Target size:",
             "全局四周留白:": "Global margin:",
             "开始批量处理": "Start Batch Processing",
-            "提交处理任务": "Submit Task",
+            "添加到队列": "Add to Queue",
+            "提交处理任务": "Add to Queue",
             "任务队列": "Task Queue",
             "取消任务": "Cancel Task",
             "查看结果": "View Results",
@@ -322,6 +353,7 @@ class MainWindow(QMainWindow):
             "中止": "Cancel",
             "就绪": "Ready",
             "运行日志": "Run Log",
+            "收起": "Hide",
             "当前帧:": "Current frame:",
             "框选模式": "Box Mode",
             "标点微调": "Point Refinement",
@@ -338,11 +370,7 @@ class MainWindow(QMainWindow):
             "界面主题:": "Theme:",
             "夜间模式": "Dark",
             "白天模式": "Light",
-            "1. 序列目录（覆盖前自动无损备份）": "1. Sequence Folder (Automatic Backup Before Overwrite)",
-            "2. SAM 2 序列追踪模型": "2. SAM 2 Sequence Tracking Model",
-            "3. 边缘与 360° 全局居中裁剪": "3. Edges & Global 360° Centered Crop",
             "推荐用法：先用【框选模式】框住整个产品，再切到【标点微调】在黑色进气口等暗部补点（绿点）；随后从当前帧列表选择另一角度并标注，即可触发双向传播融合。": "Suggested: box the product, add foreground points on dark areas, then annotate another angle to enable bidirectional fusion.",
-            "已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）": "Keyframes: none (defaults to the center of frame 1)",
         }
         self.setWindowTitle(
             translations["SAM 2 360° 产品序列智能去背与居中工作室"]
@@ -366,7 +394,22 @@ class MainWindow(QMainWindow):
         for index, name in enumerate(main_tab_names):
             self.tabs.setTabText(index, name)
 
+        dynamic_widgets = {
+            self.queue_status_label,
+            self.device_status_label,
+            self.log_btn,
+            self.log_drawer_title,
+            self.log_drawer_hint,
+            self.log_drawer_close_btn,
+            self.settings_btn,
+            self.zoom_label,
+            self.task_action_btn,
+            self.history_btn,
+            self.sidebar_toggle_btn,
+        }
         for widget in self.findChildren(QWidget):
+            if widget in dynamic_widgets:
+                continue
             if not isinstance(widget, QLineEdit) and hasattr(widget, "text") and hasattr(widget, "setText"):
                 original = self._text_translations.get(widget)
                 if original is None:
@@ -411,6 +454,7 @@ class MainWindow(QMainWindow):
         self.preview_360_widget.set_language(language)
         self.settings_dialog.set_language(language)
         self.prompt_canvas.set_language(language)
+        self.frame_dial.set_language(language)
         self._translate_annotation_controls(language)
         self._refresh_summary_label()
         self._translate_task_controls()
@@ -424,43 +468,117 @@ class MainWindow(QMainWindow):
             (self.clear_all_btn, "清空全部帧", "Clear all frames"),
             (self.mode_box_btn, "框选模式：拖动鼠标绘制目标框", "Box mode: drag to draw a bounding box"),
             (self.mode_point_btn, "标点微调：左键前景点／右键背景点", "Point refinement: left foreground / right background"),
+            (self.zoom_out_btn, "缩小图片（滚轮向下）", "Zoom out (scroll down)"),
+            (self.zoom_in_btn, "放大图片（滚轮向上）", "Zoom in (scroll up)"),
+            (self.zoom_fit_btn, "适应画布 (100%)", "Fit canvas (100%)"),
             (self.settings_btn, "设置", "Settings"),
+            (self.history_btn, "还原备份", "Restore Backup"),
+            (self.log_btn, "展开或收起运行日志", "Toggle run log drawer"),
+            (self.log_drawer_close_btn, "收起运行日志", "Hide run log drawer"),
         )
         for button, zh, en in labels:
             label = en if english else zh
             button.setToolTip(label)
             button.setAccessibleName(label)
+        self._update_sidebar_toggle_state()
 
-    def _dock_settings_button(self, index):
-        if not 0 <= index < len(self._preview_footers):
+    def _update_sidebar_toggle_state(self) -> None:
+        collapsed = self._sidebar_collapsed
+        english = self._applied_language == "en"
+        icon_name = "panel_open" if collapsed else "panel_close"
+        self.sidebar_toggle_btn._icon_name = icon_name
+        self.sidebar_toggle_btn.set_theme(self._applied_theme)
+        tip = ("Show left panel" if collapsed else "Hide left panel") if english else ("展开左侧面板" if collapsed else "收起左侧面板")
+        self.sidebar_toggle_btn.setToolTip(tip)
+        self.sidebar_toggle_btn.setAccessibleName(tip)
+
+    def _on_sidebar_anim_step(self, value) -> None:
+        w = max(0, int(round(value)))
+        self.left_panel.setMaximumWidth(w)
+        total = max(w + 420, self.splitter.width())
+        self.splitter.setSizes([w, total - w])
+
+    def _finish_sidebar_anim(self) -> None:
+        self.left_panel.set_slide_width(None)
+        if self._sidebar_collapsed:
+            self.left_panel.hide()
+            self.left_panel.setMinimumWidth(375)
+            self.left_panel.setMaximumWidth(455)
+        else:
+            self.left_panel.show()
+            self.left_panel.setMinimumWidth(375)
+            self.left_panel.setMaximumWidth(455)
+            total = max(self._saved_left_width + 420, self.splitter.width())
+            self.splitter.setSizes([self._saved_left_width, total - self._saved_left_width])
+
+    def _toggle_left_panel(self) -> None:
+        was_running = self._sidebar_anim.state() == QVariantAnimation.State.Running
+        if not self._sidebar_collapsed and not was_running and self.left_panel.width() >= 300:
+            self._saved_left_width = self.left_panel.width()
+        self._sidebar_anim.stop()
+        self._sidebar_collapsed = not self._sidebar_collapsed
+        self._update_sidebar_toggle_state()
+
+        if not self._applied_motion:
+            self._finish_sidebar_anim()
             return
-        for layout in self._preview_footers:
-            layout.removeWidget(self.settings_btn)
-        self._preview_footers[index].addWidget(
-            self.settings_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        self.settings_btn.show()
+
+        start_w = self.left_panel.width() if self.left_panel.isVisible() else 0
+        end_w = 0 if self._sidebar_collapsed else self._saved_left_width
+        self.left_panel.setMinimumWidth(0)
+        self.left_panel.set_slide_width(self._saved_left_width)
+        if not self._sidebar_collapsed:
+            self.left_panel.setMaximumWidth(start_w)
+            self.left_panel.show()
+        self._sidebar_anim.setStartValue(float(start_w))
+        self._sidebar_anim.setEndValue(float(end_w))
+        self._sidebar_anim.start()
+
+    def _toggle_log_drawer(self, checked: bool) -> None:
+        self._drawer_anim.stop()
+        if checked:
+            self.log_drawer.show()
+            self._refresh_selected_log()
+        if not self._applied_motion:
+            self.log_drawer.setMaximumHeight(self._log_drawer_height if checked else 0)
+            self.log_drawer.setVisible(checked)
+            return
+        start = self.log_drawer.maximumHeight()
+        end = self._log_drawer_height if checked else 0
+        self._drawer_anim.setStartValue(start)
+        self._drawer_anim.setEndValue(end)
+        self._drawer_anim.start()
+
+    def _on_drawer_anim_finished(self) -> None:
+        if not self.log_btn.isChecked():
+            self.log_drawer.hide()
+        else:
+            sb = self.log_box.verticalScrollBar()
+            sb.setValue(sb.maximum())
 
     def _build_ui(self) -> None:
         central = FlowBackdrop()
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(14, 14, 14, 14)
-        root_layout.setSpacing(10)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        # The settings button is docked in each active tab's existing footer.
-        self.settings_btn = MotionButton("设置", icon_name="settings")
-        self.settings_btn.setObjectName("settingsBtn")
-        self.settings_btn.clicked.connect(self.show_settings)
-        splitter = QSplitter(Qt.Horizontal)
-        root_layout.addWidget(splitter, 1)
+        workspace = QWidget()
+        workspace_layout = QVBoxLayout(workspace)
+        workspace_layout.setContentsMargins(14, 14, 14, 10)
+        workspace_layout.setSpacing(10)
+        self.splitter = QSplitter(Qt.Horizontal)
+        workspace_layout.addWidget(self.splitter, 1)
+        root_layout.addWidget(workspace, 1)
 
         # ================= 左侧控制面板 =================
-        left_panel = QWidget()
+        self.left_panel = _LeftSlidePanel()
+        left_panel = self.left_panel
         left_panel.setMinimumWidth(375)
         left_panel.setMaximumWidth(455)
-        left_layout = QVBoxLayout(left_panel)
+        left_layout = QVBoxLayout(left_panel.content)
         left_layout.setContentsMargins(0, 0, 8, 0)
+        left_layout.setSpacing(10)
 
         # 1. 目录与文件管理区
         dir_group = QGroupBox("1. 序列目录（覆盖前自动无损备份）")
@@ -566,94 +684,91 @@ class MainWindow(QMainWindow):
 
         self.settings_dialog.crop_layout.addWidget(proc_group)
 
-        # 4. 执行按钮与忙碌指示器
+        # 4. 添加到队列按钮
         btn_row = QHBoxLayout()
-        self.start_btn = MotionButton("提交处理任务")
+        self.start_btn = MotionButton("添加到队列")
         self.start_btn.setObjectName("primaryBtn")
+        self.start_btn.setMinimumHeight(36)
         self.start_btn.clicked.connect(self._submit_task)
-        self.busy_indicator = BusyIndicator()
         btn_row.addWidget(self.start_btn, 1)
-        btn_row.addWidget(self.busy_indicator, 0, Qt.AlignVCenter)
         left_layout.addLayout(btn_row)
-
-        self.status_label = QLabel("就绪")
-        self.status_label.setObjectName("mutedText")
-        left_layout.addWidget(self.status_label)
 
         # Tasks remain visible while annotating another product.
         self.task_group = QGroupBox("任务队列")
         task_layout = QVBoxLayout(self.task_group)
         self.task_tree = QTreeWidget()
+        self.task_tree.setObjectName("taskTree")
         self.task_tree.setColumnCount(3)
         self.task_tree.setHeaderLabels(["产品目录", "状态", "进度"])
         self.task_tree.setRootIsDecorated(False)
         self.task_tree.setUniformRowHeights(True)
         self.task_tree.setAlternatingRowColors(True)
-        self.task_tree.setMinimumHeight(140)
-        self.task_tree.setMaximumHeight(230)
+        self.task_tree.setMinimumHeight(180)
         self.task_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.task_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.task_tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.task_tree.currentItemChanged.connect(self._on_task_selected)
+        self.task_tree.itemClicked.connect(self._on_task_clicked)
         self.task_tree.itemDoubleClicked.connect(lambda *_: self._view_task_results())
-        task_layout.addWidget(self.task_tree)
+        task_layout.addWidget(self.task_tree, 1)
         self.task_stage_label = QLabel("未选择任务")
         self.task_stage_label.setWordWrap(True)
         self.task_stage_label.setMaximumHeight(48)
         task_layout.addWidget(self.task_stage_label)
         task_actions = QHBoxLayout()
-        self.task_view_btn = MotionButton("查看结果")
-        self.task_view_btn.clicked.connect(self._view_task_results)
-        self.task_cancel_btn = MotionButton("取消任务")
-        self.task_cancel_btn.clicked.connect(self._cancel_selected_task)
-        self.task_remove_btn = MotionButton("清除记录")
-        self.task_remove_btn.clicked.connect(self._remove_selected_task)
-        for button in (self.task_view_btn, self.task_cancel_btn, self.task_remove_btn):
-            button.setEnabled(False)
-            task_actions.addWidget(button)
-        task_layout.addLayout(task_actions)
+        task_actions.setSpacing(6)
+        self.task_action_btn = MotionButton("确认")
+        self.task_action_btn.setObjectName("confirmBtn")
+        self.task_action_btn.setMinimumHeight(34)
+        self.task_action_btn.setEnabled(False)
+        self.task_action_btn.clicked.connect(self._run_selected_task_action)
         self.task_cancel_all_btn = MotionButton("取消全部")
+        self.task_cancel_all_btn.setMinimumHeight(34)
         self.task_cancel_all_btn.setEnabled(False)
         self.task_cancel_all_btn.clicked.connect(self._cancel_all_tasks)
-        history_row = QHBoxLayout()
-        self.history_btn = MotionButton("历史记录")
-        self.history_btn.clicked.connect(self._show_history)
-        history_row.addWidget(self.history_btn)
-        history_row.addWidget(self.task_cancel_all_btn)
-        task_layout.addLayout(history_row)
-        left_layout.addWidget(self.task_group)
+        self.history_btn = MotionButton(icon_name="history")
+        self.history_btn.setObjectName("iconAction")
+        self.history_btn.setFixedSize(34, 34)
+        self.history_btn.setIconSize(QSize(19, 19))
+        self.history_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.history_btn.clicked.connect(self._show_restore_dialog)
+        task_actions.addWidget(self.task_action_btn, 1)
+        task_actions.addWidget(self.task_cancel_all_btn)
+        task_actions.addWidget(self.history_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        task_layout.addLayout(task_actions)
+        left_layout.addWidget(self.task_group, 1)
 
-        # 5. Selected task's log (or general log if no task is selected).
-        log_group = QGroupBox("运行日志")
-        log_layout = QVBoxLayout(log_group)
-        self.log_box = QPlainTextEdit()
-        self.log_box.setReadOnly(True)
-        self.log_box.setMaximumBlockCount(1000)
-        log_layout.addWidget(self.log_box)
-        left_layout.addWidget(log_group, 1)
-
-        splitter.addWidget(left_panel)
+        self.splitter.addWidget(left_panel)
 
         # ================= 右侧可视化工作区 =================
         self.tabs = QTabWidget()
         self.tabs.setObjectName("previewTabs")
         self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setDrawBase(False)
+
+        corner = QWidget()
+        corner_layout = QHBoxLayout(corner)
+        corner_layout.setContentsMargins(0, 0, 8, 0)
+        corner_layout.setSpacing(0)
+        self.sidebar_toggle_btn = MotionButton(icon_name="panel_close")
+        self.sidebar_toggle_btn.setObjectName("sidebarToggleBtn")
+        self.sidebar_toggle_btn.setFixedSize(32, 32)
+        self.sidebar_toggle_btn.setIconSize(QSize(19, 19))
+        self.sidebar_toggle_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.sidebar_toggle_btn.clicked.connect(self._toggle_left_panel)
+        corner_layout.addWidget(self.sidebar_toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.tabs.setCornerWidget(corner, Qt.Corner.TopLeftCorner)
 
         # Tab 1: 多关键帧 SAM 2 提示标注区（Box + Points）
         prompt_tab = QWidget()
         pt_layout = QVBoxLayout(prompt_tab)
 
-        # Current-frame selector and four compact, keyboard-accessible actions.
+        # Current-frame simulated scroll wheel and four compact, keyboard-accessible actions.
         frame_bar = QHBoxLayout()
         frame_bar.setSpacing(6)
-        frame_bar.addWidget(QLabel("当前帧:"))
-        self.keyframe_combo = QComboBox()
-        self.keyframe_combo.setMinimumHeight(34)
-        self.keyframe_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.keyframe_combo.setMinimumContentsLength(12)
-        self.keyframe_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.keyframe_combo.currentIndexChanged.connect(self._on_keyframe_changed)
-        frame_bar.addWidget(self.keyframe_combo, 1)
+        self.frame_dial = FrameDial()
+        self.frame_dial.currentIndexChanged.connect(self._on_keyframe_changed)
+        frame_bar.addWidget(self.frame_dial, 1)
 
         self.clear_box_btn = MotionButton(icon_name="clear_box")
         self.undo_pt_btn = MotionButton(icon_name="undo_point")
@@ -666,7 +781,8 @@ class MainWindow(QMainWindow):
             (self.clear_all_btn, self._on_clear_all_frames, "clearAllAction"),
         ):
             button.setObjectName(object_name)
-            button.setFixedSize(36, 34)
+            button.setFixedSize(36, 36)
+            button.setIconSize(QSize(20, 20))
             button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             button.clicked.connect(slot)
             frame_bar.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -674,12 +790,17 @@ class MainWindow(QMainWindow):
 
         # Annotation modes keep their original exclusive semantics.
         tool_bar = QHBoxLayout()
+        tool_bar.setSpacing(8)
         self.mode_box_btn = MotionButton("框选模式", icon_name="box")
         self.mode_box_btn.setObjectName("boxModeBtn")
+        self.mode_box_btn.setIconSize(QSize(19, 19))
+        self.mode_box_btn.setMinimumHeight(34)
         self.mode_box_btn.setCheckable(True)
         self.mode_box_btn.setChecked(True)
         self.mode_point_btn = MotionButton("标点微调", icon_name="point")
         self.mode_point_btn.setObjectName("pointModeBtn")
+        self.mode_point_btn.setIconSize(QSize(19, 19))
+        self.mode_point_btn.setMinimumHeight(34)
         self.mode_point_btn.setCheckable(True)
 
         self.mode_group = QButtonGroup(self)
@@ -691,10 +812,36 @@ class MainWindow(QMainWindow):
         tool_bar.addWidget(self.mode_box_btn)
         tool_bar.addWidget(self.mode_point_btn)
         tool_bar.addStretch(1)
+
+        zoom_group = QHBoxLayout()
+        zoom_group.setSpacing(4)
+        self.zoom_out_btn = MotionButton(icon_name="zoom_out")
+        self.zoom_label = QLabel("100%")
+        self.zoom_label.setObjectName("zoomReadout")
+        self.zoom_label.setMinimumWidth(44)
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_in_btn = MotionButton(icon_name="zoom_in")
+        self.zoom_fit_btn = MotionButton(icon_name="fit")
+        for button, slot, obj in (
+            (self.zoom_out_btn, lambda: self.prompt_canvas.zoom_out(), "zoomIconBtn"),
+            (self.zoom_in_btn, lambda: self.prompt_canvas.zoom_in(), "zoomIconBtn"),
+            (self.zoom_fit_btn, lambda: self.prompt_canvas.reset_zoom(), "zoomIconBtn"),
+        ):
+            button.setObjectName(obj)
+            button.setFixedSize(28, 28)
+            button.setIconSize(QSize(16, 16))
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            button.clicked.connect(slot)
+        zoom_group.addWidget(self.zoom_out_btn)
+        zoom_group.addWidget(self.zoom_label)
+        zoom_group.addWidget(self.zoom_in_btn)
+        zoom_group.addWidget(self.zoom_fit_btn)
+        tool_bar.addLayout(zoom_group)
         pt_layout.addLayout(tool_bar)
 
         self.prompt_canvas = PromptCanvasWidget()
         self.prompt_canvas.prompts_changed.connect(self._on_prompts_changed)
+        self.prompt_canvas.zoom_changed.connect(self._on_zoom_changed)
         pt_layout.addWidget(self.prompt_canvas, 1)
 
         self.prompt_hint_label = QLabel(
@@ -724,13 +871,107 @@ class MainWindow(QMainWindow):
         self.preview_360_widget = Preview360Widget()
         self.tabs.addTab(self.preview_360_widget, "3. 360° 旋转预览")
 
-        self._preview_footers = (prompt_footer, self.compare_widget.footer_layout, self.preview_360_widget.footer_layout)
-        self.tabs.currentChanged.connect(self._dock_settings_button)
-        self._dock_settings_button(self.tabs.currentIndex())
+        self.splitter.addWidget(self.tabs)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
 
-        splitter.addWidget(self.tabs)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
+        # ================= 底部可折叠运行日志抽屉 =================
+        self.log_drawer = QFrame()
+        self.log_drawer.setObjectName("logDrawer")
+        self.log_drawer.setMinimumHeight(0)
+        self.log_drawer.setMaximumHeight(0)
+        drawer_layout = QVBoxLayout(self.log_drawer)
+        drawer_layout.setContentsMargins(0, 0, 0, 0)
+        drawer_layout.setSpacing(0)
+
+        drawer_header = QWidget()
+        drawer_header.setObjectName("logDrawerHeader")
+        drawer_header.setFixedHeight(32)
+        header_layout = QHBoxLayout(drawer_header)
+        header_layout.setContentsMargins(14, 0, 10, 0)
+        header_layout.setSpacing(8)
+        self.log_drawer_title = QLabel("运行日志")
+        self.log_drawer_title.setObjectName("drawerTitle")
+        self.log_drawer_hint = QLabel("常规日志")
+        self.log_drawer_hint.setObjectName("mutedText")
+        self.log_drawer_close_btn = MotionButton("收起", icon_name="chevron_down")
+        self.log_drawer_close_btn.setObjectName("drawerCloseBtn")
+        self.log_drawer_close_btn.setIconSize(QSize(14, 14))
+        self.log_drawer_close_btn.clicked.connect(lambda: self.log_btn.setChecked(False))
+        header_layout.addWidget(self.log_drawer_title)
+        header_layout.addWidget(self.log_drawer_hint)
+        header_layout.addStretch(1)
+        header_layout.addWidget(self.log_drawer_close_btn)
+        drawer_layout.addWidget(drawer_header)
+
+        self.log_box = QPlainTextEdit()
+        self.log_box.setObjectName("logBox")
+        self.log_box.setReadOnly(True)
+        self.log_box.setMaximumBlockCount(1000)
+        drawer_layout.addWidget(self.log_box, 1)
+        self.log_drawer.hide()
+        root_layout.addWidget(self.log_drawer)
+
+        self._drawer_anim = QPropertyAnimation(self.log_drawer, b"maximumHeight", self)
+        self._drawer_anim.setDuration(200)
+        self._drawer_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._drawer_anim.finished.connect(self._on_drawer_anim_finished)
+
+        self._sidebar_anim = QVariantAnimation(self)
+        self._sidebar_anim.setDuration(240)
+        self._sidebar_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._sidebar_anim.valueChanged.connect(self._on_sidebar_anim_step)
+        self._sidebar_anim.finished.connect(self._finish_sidebar_anim)
+
+        # ================= 底部单行状态栏 =================
+        self.bottom_bar = QFrame()
+        self.bottom_bar.setObjectName("bottomBar")
+        self.bottom_bar.setFixedHeight(40)
+        bar_layout = QHBoxLayout(self.bottom_bar)
+        bar_layout.setContentsMargins(14, 0, 12, 0)
+        bar_layout.setSpacing(10)
+
+        self.status_dot = QLabel()
+        self.status_dot.setObjectName("statusDot")
+        self.status_dot.setFixedSize(8, 8)
+        self.status_dot.setProperty("active", False)
+        bar_layout.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.queue_status_label = QLabel("运行 0 | 排队 0")
+        self.queue_status_label.setObjectName("queueStatusText")
+        bar_layout.addWidget(self.queue_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        bar_divider = QFrame()
+        bar_divider.setObjectName("barDivider")
+        bar_divider.setFrameShape(QFrame.Shape.VLine)
+        bar_divider.setFixedHeight(14)
+        bar_layout.addWidget(bar_divider, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.device_status_label = QLabel("显存状态检测中")
+        self.device_status_label.setObjectName("deviceStatusText")
+        bar_layout.addWidget(self.device_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        bar_layout.addStretch(1)
+
+        self.busy_indicator = BusyIndicator()
+        bar_layout.addWidget(self.busy_indicator, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.log_btn = MotionButton("运行日志", icon_name="log")
+        self.log_btn.setObjectName("logDrawerBtn")
+        self.log_btn.setIconSize(QSize(16, 16))
+        self.log_btn.setCheckable(True)
+        self.log_btn.setMinimumHeight(28)
+        self.log_btn.toggled.connect(self._toggle_log_drawer)
+        bar_layout.addWidget(self.log_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.settings_btn = MotionButton("设置", icon_name="settings")
+        self.settings_btn.setObjectName("settingsBtn")
+        self.settings_btn.setIconSize(QSize(16, 16))
+        self.settings_btn.setMinimumHeight(28)
+        self.settings_btn.clicked.connect(self.show_settings)
+        bar_layout.addWidget(self.settings_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        root_layout.addWidget(self.bottom_bar)
 
     def _append_log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -770,18 +1011,6 @@ class MainWindow(QMainWindow):
         selected_model = self.model_combo.itemData(index)
         self._append_log(f"已选择 SAM 2 模型: {selected_model}")
 
-    def _format_frame_label(self, idx: int) -> str:
-        name = self._image_paths[idx].name
-        kp = self._keyframe_prompts.get(idx)
-        if kp is None or kp.is_empty():
-            return f"第 {idx + 1} 帧 - {name}"
-        tags = []
-        if kp.box is not None:
-            tags.append("框")
-        if kp.points:
-            tags.append(f"{len(kp.points)}点")
-        return f"★ 第 {idx + 1} 帧 - {name} [{'+'.join(tags)}]"
-
     def _refresh_summary_label(self) -> None:
         if not self._keyframe_prompts:
             summary = ("Keyframes: none (defaults to the center of frame 1)" if self._applied_language == "en"
@@ -813,22 +1042,25 @@ class MainWindow(QMainWindow):
         self._keyframe_prompts.clear()
         count = len(self._image_paths)
 
-        self.keyframe_combo.blockSignals(True)
-        self.keyframe_combo.clear()
-        for idx in range(count):
-            self.keyframe_combo.addItem(self._format_frame_label(idx))
-        self.keyframe_combo.blockSignals(False)
+        self.frame_dial.reset(self._image_paths)
 
         if count > 0:
             self.seq_info_label.setText(f"已加载 {count} 张图片（按自然顺序排列）")
+            self.prompt_canvas.reset_zoom()
             self.prompt_canvas.load_frame(self._image_paths[0], KeyframePrompt())
             self._append_log(f"已加载目录: {folder} ({count} 张图片)")
         else:
             self.seq_info_label.setText("目录中未找到支持的图片文件")
+            self.prompt_canvas.reset_zoom()
             self.prompt_canvas.clear_prompts()
             self._append_log("警告: 选定目录下没有可处理的图片文件。")
 
         self._refresh_summary_label()
+
+    def _on_zoom_changed(self, zoom: float) -> None:
+        self.zoom_label.setText(f"{round(zoom * 100)}%")
+        self.zoom_out_btn.setEnabled(zoom > self.prompt_canvas.MIN_ZOOM + 1e-4)
+        self.zoom_in_btn.setEnabled(zoom < self.prompt_canvas.MAX_ZOOM - 1e-4)
 
     def _on_keyframe_changed(self, idx: int) -> None:
         if 0 <= idx < len(self._image_paths):
@@ -848,13 +1080,12 @@ class MainWindow(QMainWindow):
         if not self._image_paths:
             return
         self._keyframe_prompts.clear()
-        for idx in range(len(self._image_paths)):
-            self.keyframe_combo.setItemText(idx, self._format_frame_label(idx))
+        self.frame_dial.set_marks(())
         self.prompt_canvas.set_prompt(KeyframePrompt(), emit_signal=False)
         self._refresh_summary_label()
 
     def _on_prompts_changed(self) -> None:
-        idx = self.keyframe_combo.currentIndex()
+        idx = self.frame_dial.currentIndex()
         if idx < 0 or idx >= len(self._image_paths):
             return
 
@@ -864,7 +1095,7 @@ class MainWindow(QMainWindow):
         else:
             self._keyframe_prompts[idx] = kp
 
-        self.keyframe_combo.setItemText(idx, self._format_frame_label(idx))
+        self.frame_dial.set_marks(self._keyframe_prompts.keys())
         self._refresh_summary_label()
 
     @staticmethod
@@ -934,9 +1165,9 @@ class MainWindow(QMainWindow):
         return self._manager.tasks.get(self._selected_task_id())
 
     def _add_task_row(self, task_id):
-        task = self._manager.tasks[task_id]
         item = QTreeWidgetItem()
         item.setData(0, Qt.ItemDataRole.UserRole, task_id)
+        item.setSizeHint(0, QSize(0, 38))
         self._task_rows[task_id] = item
         self.task_tree.addTopLevelItem(item)
         self._refresh_task_names()
@@ -959,6 +1190,10 @@ class MainWindow(QMainWindow):
 
     def _update_task_row(self, task_id):
         task = self._manager.tasks.get(task_id)
+        if task is not None and task.status == "cancelled" and task_id in self._auto_remove_cancelled:
+            if self._manager.remove(task_id):
+                self._auto_remove_cancelled.discard(task_id)
+                return
         item = self._task_rows.get(task_id)
         if task is None or item is None:
             return
@@ -970,11 +1205,16 @@ class MainWindow(QMainWindow):
             self.compare_widget.load_results("", [])
             self.preview_360_widget.load_sequence([])
             self._viewed_task_id = None
+        if task.status == "completed" and task.results_valid and task.processed_paths and task.backup_dir:
+            if self._viewed_task_id is None or self._selected_task_id() == task_id:
+                self._load_task_preview(task)
         if self._selected_task_id() == task_id:
             self._refresh_selected_task()
 
     def _remove_task_row(self, task_id):
-        if self._viewed_task_id == task_id:
+        keep = task_id in self._keep_preview_on_remove
+        self._keep_preview_on_remove.discard(task_id)
+        if self._viewed_task_id == task_id and not keep:
             self.compare_widget.load_results("", [])
             self.preview_360_widget.load_sequence([])
             self._viewed_task_id = None
@@ -986,10 +1226,25 @@ class MainWindow(QMainWindow):
 
     def _on_task_selected(self, *_):
         self._shown_logs = None
+        task = self._selected_task()
+        if task and task.status == "completed" and task.results_valid and task.processed_paths and task.backup_dir:
+            self._load_task_preview(task)
         self._refresh_selected_task()
+
+    def _on_task_clicked(self, item, _column):
+        task_id = item.data(0, Qt.ItemDataRole.UserRole) if item else None
+        task = self._manager.tasks.get(task_id)
+        if task and task.status == "completed" and task.results_valid and task.processed_paths and task.backup_dir:
+            if self._load_task_preview(task):
+                self.tabs.setCurrentIndex(2)
 
     def _refresh_selected_log(self):
         task = self._selected_task()
+        english = self._applied_language == "en"
+        if task:
+            self.log_drawer_hint.setText(f"Task #{task.id}" if english else f"任务 #{task.id}")
+        else:
+            self.log_drawer_hint.setText("General" if english else "常规日志")
         lines = list(task.logs if task else self._general_logs)
         key = (task.id if task else None, tuple(lines))
         if self._shown_logs == key:
@@ -1012,24 +1267,108 @@ class MainWindow(QMainWindow):
                 stage = task.error
         self.task_stage_label.setText(stage)
         self.task_stage_label.setToolTip(stage)
-        self.task_view_btn.setEnabled(bool(task and task.status == "completed" and task.results_valid))
-        self.task_cancel_btn.setEnabled(bool(task and task.status in {"queued", "running"}))
-        self.task_remove_btn.setEnabled(bool(task and task.status in TERMINAL))
+        self._refresh_task_action_button()
         self._refresh_selected_log()
+
+    def _set_task_action_style(self, object_name: str):
+        if self.task_action_btn.objectName() != object_name:
+            self.task_action_btn.setObjectName(object_name)
+            self.task_action_btn.style().unpolish(self.task_action_btn)
+            self.task_action_btn.style().polish(self.task_action_btn)
+            self.task_action_btn.update()
+
+    def _refresh_task_action_button(self):
+        task = self._selected_task()
+        english = self._applied_language == "en"
+        btn = self.task_action_btn
+        if not task:
+            btn.setText("Confirm" if english else "确认")
+            btn.setToolTip("")
+            btn.setEnabled(False)
+            self._set_task_action_style("confirmBtn")
+            return
+        if task.status == "running":
+            btn.setText("Cancel Task" if english else "取消任务")
+            btn.setToolTip("Stop the running task and remove it from the queue" if english else "停止当前正在进行的任务并移出队列")
+            btn.setEnabled(True)
+            self._set_task_action_style("cancelActionBtn")
+        elif task.status == "queued":
+            btn.setText("Remove" if english else "移出队列")
+            btn.setToolTip("Remove this queued task before it starts" if english else "将未开始的排队任务移出队列")
+            btn.setEnabled(True)
+            self._set_task_action_style("")
+        elif task.status == "cancelling":
+            btn.setText("Cancelling…" if english else "停止中…")
+            btn.setToolTip("")
+            btn.setEnabled(False)
+            self._set_task_action_style("cancelActionBtn")
+        elif task.status == "restoring":
+            btn.setText("Restoring…" if english else "还原中…")
+            btn.setToolTip("")
+            btn.setEnabled(False)
+            self._set_task_action_style("")
+        elif task.status in TERMINAL:
+            btn.setText("Confirm" if english else "确认")
+            btn.setToolTip("Acknowledge and remove from queue" if english else "确认并自动移出队列")
+            btn.setEnabled(True)
+            self._set_task_action_style("confirmBtn")
+        else:
+            btn.setText("Confirm" if english else "确认")
+            btn.setToolTip("")
+            btn.setEnabled(False)
+            self._set_task_action_style("")
+
+    def _run_selected_task_action(self):
+        task = self._selected_task()
+        if not task:
+            return
+        if task.status == "running":
+            self._auto_remove_cancelled.add(task.id)
+            self._manager.cancel(task.id)
+        elif task.status == "queued":
+            self._auto_remove_cancelled.add(task.id)
+            self._manager.cancel(task.id)
+            if self._manager.remove(task.id):
+                self._auto_remove_cancelled.discard(task.id)
+        elif task.status in TERMINAL:
+            if task.status == "completed" and task.results_valid:
+                self._keep_preview_on_remove.add(task.id)
+            self._manager.remove(task.id)
+        self._refresh_task_action_button()
+
+    def _format_device_status(self, english: bool) -> str:
+        raw = self._manager.device_summary()
+        if english:
+            return raw
+        if raw.startswith("GPU: ") and raw.endswith(" GiB free"):
+            mem = raw[len("GPU: "):-len(" GiB free")].replace("/", " / ")
+            return f"显存 {mem} GiB 可用"
+        if raw == "GPU: serial":
+            return "GPU 串行模式"
+        if raw.endswith(": serial"):
+            return f"{raw.split(':')[0]} 串行模式"
+        return raw
 
     def _refresh_queue_summary(self):
         running = self._manager.running_count
         restoring = sum(t.status == "restoring" for t in self._manager.tasks.values())
         pending = sum(t.status == "queued" for t in self._manager.tasks.values())
         english = self._applied_language == "en"
-        summary = f"{running} running · {pending} queued" if english else f"运行 {running} 个 · 排队 {pending} 个"
+        summary = f"{running} running | {pending} queued" if english else f"运行 {running} | 排队 {pending}"
         if restoring:
-            summary += f" · {restoring} restoring" if english else f" · 还原中 {restoring} 个"
-        self.status_label.setText(summary + "\n" + self._manager.device_summary())
-        self.busy_indicator.set_running(self._manager.has_active_tasks)
+            summary += f" | {restoring} restoring" if english else f" | 还原中 {restoring}"
+        self.queue_status_label.setText(summary)
+        self.device_status_label.setText(self._format_device_status(english))
+        active = self._manager.has_active_tasks
+        self.busy_indicator.set_running(active)
+        if self.status_dot.property("active") != active:
+            self.status_dot.setProperty("active", active)
+            self.status_dot.style().unpolish(self.status_dot)
+            self.status_dot.style().polish(self.status_dot)
         self.task_cancel_all_btn.setEnabled(not self._closing_tasks and any(
             t.status in {"queued", "running"} for t in self._manager.tasks.values()
         ))
+        self._refresh_task_action_button()
         if self._closing_tasks and not self._manager.has_active_tasks:
             QTimer.singleShot(0, self.close)
 
@@ -1037,45 +1376,62 @@ class MainWindow(QMainWindow):
         english = self._applied_language == "en"
         self.task_group.setTitle("Task Queue" if english else "任务队列")
         self.task_tree.setHeaderLabels(["Product Folder", "Status", "Progress"] if english else ["产品目录", "状态", "进度"])
-        self.start_btn.setText("Submit Task" if english else "提交处理任务")
-        self.task_view_btn.setText("View Results" if english else "查看结果")
-        self.task_cancel_btn.setText("Cancel Task" if english else "取消任务")
-        self.task_remove_btn.setText("Remove" if english else "移出队列")
-        self.history_btn.setText("History" if english else "历史记录")
+        self.start_btn.setText("Add to Queue" if english else "添加到队列")
+        self.log_btn.setText("Run Log" if english else "运行日志")
+        self.settings_btn.setText("Settings" if english else "设置")
+        self.log_drawer_title.setText("Run Log" if english else "运行日志")
+        self.log_drawer_close_btn.setText("Hide" if english else "收起")
         self.task_cancel_all_btn.setText("Cancel All" if english else "取消全部")
         for task_id in list(self._task_rows):
             self._update_task_row(task_id)
         self._refresh_selected_task()
         self._refresh_queue_summary()
 
-    def _cancel_selected_task(self):
-        task_id = self._selected_task_id()
-        if task_id is not None:
-            self._manager.cancel(task_id)
-
     def _cancel_all_tasks(self):
         if not self._manager.has_active_tasks:
             return
         if QMessageBox.question(self, "取消全部任务", "停止全部运行和排队中的任务？运行中的任务可能已写入部分图片，原图已备份。") == QMessageBox.StandardButton.Yes:
+            active_ids = [tid for tid, t in self._manager.tasks.items() if t.status in {"queued", "running"}]
+            self._auto_remove_cancelled.update(active_ids)
             self._manager.cancel_all()
+            for task_id in active_ids:
+                task = self._manager.tasks.get(task_id)
+                if task and task.status == "cancelled" and self._manager.remove(task_id):
+                    self._auto_remove_cancelled.discard(task_id)
 
-    def _history_error(self, message):
-        QMessageBox.warning(self, "History" if self._applied_language == "en" else "历史记录",
-                            ("Could not save task history: " if self._applied_language == "en"
-                             else "任务历史保存失败，请保留原图备份：") + message)
-
-    def _show_history(self):
-        try:
-            dialog = HistoryDialog(self._manager, self, self._applied_language == "en")
-        except sqlite3.Error as exc:
-            QMessageBox.warning(self, self.history_btn.text(), str(exc))
-            return
+    def _show_restore_dialog(self):
+        active_dirs = [t.directory for t in self._manager.tasks.values() if t.status in ACTIVE]
+        dialog = RestoreDialog(
+            self.input_dir_edit.text().strip(),
+            self,
+            self._applied_language == "en",
+            active_dirs=active_dirs,
+        )
         for button in dialog.findChildren(MotionButton):
             button.set_theme(self._applied_theme)
             button.set_motion_enabled(self._applied_motion)
-        dialog.restoring.connect(self._clear_restoring_preview)
+        dialog.restored.connect(self._on_manual_restored)
         dialog.exec()
         dialog.deleteLater()
+
+    def _on_manual_restored(self, target_dir):
+        target = Path(target_dir).resolve()
+        current = self.input_dir_edit.text().strip()
+        viewed = self._manager.tasks.get(self._viewed_task_id) if self._viewed_task_id is not None else None
+        if viewed is None or Path(viewed.directory).resolve() == target:
+            self.compare_widget.load_results("", [])
+            self.preview_360_widget.load_sequence([])
+            self._viewed_task_id = None
+        for task_id, task in list(self._manager.tasks.items()):
+            if Path(task.directory).resolve() == target and task.status in TERMINAL:
+                self._manager.remove(task_id)
+        if current and Path(current).resolve() == target:
+            try:
+                self._load_sequence_preview(str(target))
+                self.tabs.setCurrentIndex(0)
+            except Exception as exc:
+                self._loaded_files = ()
+                QMessageBox.warning(self, "原图已还原，请重新加载目录", str(exc))
 
     def _clear_restoring_preview(self, task_id):
         if self._viewed_task_id == task_id:
@@ -1091,9 +1447,8 @@ class MainWindow(QMainWindow):
             return
         if Path(self.input_dir_edit.text()) == Path(task.directory):
             try:
-                # Preserve new annotations only when made on the original sequence.
                 if self._loaded_files == task.files and capture_sequence(task.directory) == task.files:
-                    self._on_keyframe_changed(self.keyframe_combo.currentIndex())
+                    self._on_keyframe_changed(self.frame_dial.currentIndex())
                 else:
                     self._load_sequence_preview(task.directory)
                 if self._viewed_task_id is None:
@@ -1101,11 +1456,22 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self._loaded_files = ()
                 QMessageBox.warning(self, "原图已还原，请重新加载目录", str(exc))
-
-    def _remove_selected_task(self):
-        task_id = self._selected_task_id()
-        if task_id is not None:
+        if task_id in self._task_rows:
             self._manager.remove(task_id)
+
+    def _load_task_preview(self, task) -> bool:
+        if self._viewed_task_id == task.id:
+            return True
+        if not task.backup_dir or not task.processed_paths:
+            return False
+        try:
+            self._viewed_task_id = None
+            self.compare_widget.load_results(task.backup_dir, task.processed_paths)
+            self.preview_360_widget.load_sequence(task.processed_paths)
+            self._viewed_task_id = task.id
+            return True
+        except Exception:
+            return False
 
     def _view_task_results(self):
         task = self._selected_task()

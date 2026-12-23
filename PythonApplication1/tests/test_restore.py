@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from config import ProcessConfig
-from core.restore import Replacement, digest, restore_images
+from config import ProcessConfig, SUPPORTED_EXTENSIONS
+from core.restore import Replacement, digest, list_backup_folders, restore_from_backup_folder, restore_images
 from core.task_scheduler import TaskQueue
 
 
@@ -80,3 +80,23 @@ class RestoreTests(unittest.TestCase):
         queue.mark_started(next_task)
         next_task.status = "completed"
         self.assertFalse(queue.can_restore(first.id))
+
+    def test_manual_backup_list_and_restore(self):
+        empty_dir = self.root / "empty_sub"
+        empty_dir.mkdir()
+        (empty_dir / "note.txt").write_text("not an image", encoding="utf-8")
+        found = list_backup_folders(self.root, SUPPORTED_EXTENSIONS)
+        self.assertEqual([item[0] for item in found], [self.backup])
+        self.assertEqual(found[0][1], len(self.files))
+        restored = restore_from_backup_folder(self.backup, SUPPORTED_EXTENSIONS, self.root)
+        self.assertEqual(set(restored), {entry.name for entry in self.files})
+        for entry in self.files:
+            self.assertEqual((self.root / entry.name).read_bytes(), b"original")
+        self.assertFalse(self.backup.exists())
+
+    def test_backup_kept_when_extra_files_present(self):
+        extra = self.backup / "keep.txt"
+        extra.write_text("unrelated", encoding="utf-8")
+        restore_from_backup_folder(self.backup, SUPPORTED_EXTENSIONS, self.root)
+        self.assertTrue(self.backup.exists())
+        self.assertTrue(extra.exists())

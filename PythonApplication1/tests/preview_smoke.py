@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory() as tmp:
     until(lambda: not compare.loader.busy)
     assert compare.canvas._before_pix.toImage().pixelColor(0, 0).green() == 32
     assert compare.canvas._after_pix.toImage().pixelColor(0, 0).red() == 32
-    compare.frame_combo.setCurrentIndex(2)
+    compare.frame_dial.setCurrentIndex(2)
     until(lambda: not compare.loader.busy)
     assert compare.canvas._after_pix.toImage().pixelColor(0, 0).red() == 34
     assert len(calls) == 6

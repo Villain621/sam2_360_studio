@@ -3,100 +3,176 @@ from math import cos, sin, pi
 from time import monotonic
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation,
+    QByteArray, QEasingCurve, QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation,
 )
 from PySide6.QtGui import (
-    QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+    QColor, QIcon, QLinearGradient, QPainter, QPen, QPixmap,
     QRadialGradient, QRegion,
 )
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QPushButton, QWidget
 
 
-def _icon_pixmap(name: str, color: str) -> QPixmap:
-    """Draw at twice the logical resolution for Windows high-DPI displays."""
-    pixmap = QPixmap(48, 48)
-    pixmap.setDevicePixelRatio(2.0)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pixmap)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setPen(QPen(QColor(color), 1.8, Qt.PenStyle.SolidLine,
-                  Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    p.setBrush(Qt.BrushStyle.NoBrush)
-
-    def line(x1, y1, x2, y2):
-        p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-
-    def cross(x, y, r=3.0):
-        line(x-r, y-r, x+r, y+r)
-        line(x-r, y+r, x+r, y-r)
-
-    def corners(x, y, w, h, length=4):
-        # Four independent crop handles rather than a filled rectangle.
-        for cx, cy, dx, dy in ((x, y, 1, 1), (x+w, y, -1, 1),
-                               (x, y+h, 1, -1), (x+w, y+h, -1, -1)):
-            line(cx+dx*length, cy, cx, cy)
-            line(cx, cy, cx, cy+dy*length)
-
+def _svg_icon(name: str, color: str, accent: str, fill: str) -> str:
+    """Return a clean 24x24 Lucide/Figma-style vector SVG definition."""
     if name == "box":
-        corners(4, 4, 16, 16, 5)
-        p.drawRoundedRect(QRectF(8.5, 8.5, 7, 7), 1, 1)
-    elif name == "point":
-        p.drawEllipse(QRectF(5.5, 5.5, 13, 13))
-        for x1, y1, x2, y2 in ((12,2.5,12,7),(12,17,12,21.5),
-                                (2.5,12,7,12),(17,12,21.5,12)):
-            line(x1,y1,x2,y2)
-        p.setBrush(QColor(color))
-        p.drawEllipse(QPointF(12, 12), 1.5, 1.5)
-    elif name == "clear_box":
-        corners(3.5, 3.5, 12.5, 13, 4)
-        cross(17.5, 17.5, 3.6)
-    elif name == "undo_point":
-        path = QPainterPath(QPointF(4.5, 9))
-        path.cubicTo(8, 5, 17, 5.5, 19, 10)
-        path.cubicTo(21.5, 15.5, 15, 19.5, 10, 18.5)
-        p.drawPath(path)
-        line(4.5, 9, 4.5, 3.5)
-        line(4.5, 9, 10, 9)
-        p.setBrush(QColor(color))
-        p.drawEllipse(QPointF(10, 18.5), 1.35, 1.35)
-    elif name == "clear_frame":
-        p.drawRoundedRect(QRectF(4, 4, 16, 16), 2, 2)
-        cross(12, 12, 3.5)
-    elif name == "clear_all":
-        # Stacked frames distinguish this destructive action from one-frame clear.
-        path = QPainterPath(QPointF(7, 3))
-        path.lineTo(19, 3); path.quadTo(21, 3, 21, 5); path.lineTo(21, 17)
-        p.drawPath(path)
-        p.drawRoundedRect(QRectF(3, 7, 14, 14), 2, 2)
-        cross(10, 14, 3)
-    elif name == "settings":
-        gear = QPainterPath()
-        for i in range(32):
-            angle = -pi / 2 + i * pi / 16
-            radius = 9.2 if i % 4 in (1, 2) else 7.2
-            x, y = 12 + cos(angle) * radius, 12 + sin(angle) * radius
-            if i == 0:
-                gear.moveTo(x, y)
-            else:
-                gear.lineTo(x, y)
-        gear.closeSubpath()
-        p.drawPath(gear)
-        p.drawEllipse(QRectF(9, 9, 6, 6))
-    p.end()
+        # Four rounded viewfinder brackets + translucent inner selection frame.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <rect x="7.2" y="7.2" width="9.6" height="9.6" rx="2.2" fill="{fill}" stroke="{color}" stroke-width="1.5" stroke-dasharray="2.4 1.8"/>
+          <path d="M4 8.5V6.2A2.2 2.2 0 0 1 6.2 4H8.5" stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M15.5 4h2.3A2.2 2.2 0 0 1 20 6.2v2.3" stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M20 15.5v2.3a2.2 2.2 0 0 1-2.2 2.2h-2.3" stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M8.5 20H6.2A2.2 2.2 0 0 1 4 17.8v-2.3" stroke="{color}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>"""
+    if name == "point":
+        # Precision segmentation reticle with soft target halo and crisp center dot.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="6.4" fill="{fill}" stroke="{color}" stroke-width="1.75"/>
+          <path d="M12 2.6v3M12 18.4v3M2.6 12h3M18.4 12h3" stroke="{color}" stroke-width="1.9" stroke-linecap="round"/>
+          <circle cx="12" cy="12" r="2.4" fill="{color}"/>
+        </svg>"""
+    if name == "clear_box":
+        # Dashed corner-bracket selection box with a clean bottom-right x badge.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <rect x="4" y="4" width="13.5" height="13.5" rx="2.5" fill="{fill}" stroke="{color}" stroke-width="1.4" stroke-dasharray="2.6 2.1" opacity="0.72"/>
+          <path d="M3.5 8V6a2.5 2.5 0 0 1 2.5-2.5h2" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M13.5 3.5h2A2.5 2.5 0 0 1 18 6v2" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M8 18H6a2.5 2.5 0 0 1-2.5-2.5v-2" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="17.2" cy="17.2" r="4.6" fill="{accent}"/>
+          <path d="M15.4 15.4l3.6 3.6M19 15.4l-3.6 3.6" stroke="#ffffff" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>"""
+    if name == "undo_point":
+        # Sweeping undo arc returning to a highlighted point marker with halo.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <path d="M4.8 9.2A7.6 7.6 0 1 1 8.1 18.6" stroke="{color}" stroke-width="1.85" stroke-linecap="round"/>
+          <path d="M4.2 4.6v4.8h4.8" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="12.2" cy="12.4" r="4.1" fill="{fill}"/>
+          <circle cx="12.2" cy="12.4" r="2.2" fill="{accent}"/>
+        </svg>"""
+    if name == "clear_frame":
+        # Single rounded photo frame card with minimal landscape mark + x badge.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <rect x="3.2" y="3.8" width="14.6" height="14.2" rx="2.8" fill="{fill}" stroke="{color}" stroke-width="1.75"/>
+          <circle cx="8" cy="8.6" r="1.45" fill="{color}" opacity="0.85"/>
+          <path d="M4.3 15.1l3.6-3.4a1.2 1.2 0 0 1 1.65 0l2.15 2.05" stroke="{color}" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" opacity="0.88"/>
+          <circle cx="17.2" cy="17.2" r="4.6" fill="{accent}"/>
+          <path d="M15.4 15.4l3.6 3.6M19 15.4l-3.6 3.6" stroke="#ffffff" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>"""
+    if name == "clear_all":
+        # Stacked layered frames (back card + front rounded card) + x badge.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <path d="M7.6 5.4V4.7A2.1 2.1 0 0 1 9.7 2.6h8.7a2.1 2.1 0 0 1 2.1 2.1v8.2a2.1 2.1 0 0 1-1.3 1.95" stroke="{color}" stroke-width="1.65" stroke-linecap="round" opacity="0.65"/>
+          <rect x="3" y="6.8" width="12.6" height="12.6" rx="2.5" fill="{fill}" stroke="{color}" stroke-width="1.75"/>
+          <path d="M4.2 16.5l3-2.9a1.1 1.1 0 0 1 1.55 0l2.1 2" stroke="{color}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" opacity="0.85"/>
+          <circle cx="7.4" cy="11.1" r="1.3" fill="{color}" opacity="0.85"/>
+          <circle cx="17.2" cy="17.2" r="4.6" fill="{accent}"/>
+          <path d="M15.4 15.4l3.6 3.6M19 15.4l-3.6 3.6" stroke="#ffffff" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>"""
+    if name == "settings":
+        # Clean rounded-tooth Lucide-style gear.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="{fill}" stroke="{color}" stroke-width="1.75" stroke-linejoin="round"/>
+          <circle cx="12" cy="12" r="3" stroke="{color}" stroke-width="1.75"/>
+        </svg>"""
+    if name == "log":
+        # Rounded terminal/console icon for the collapsible run log drawer.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="4" width="18" height="16" rx="3" fill="{fill}" stroke="{color}" stroke-width="1.75"/>
+          <path d="M7.2 9.2l2.9 2.8-2.9 2.8" stroke="{color}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M12.2 14.8h4.5" stroke="{color}" stroke-width="1.75" stroke-linecap="round"/>
+        </svg>"""
+    if name == "chevron_up":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <path d="M6 14.8l6-6 6 6" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>"""
+    if name == "chevron_down":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <path d="M6 9.2l6 6 6-6" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>"""
+    if name == "zoom_in":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <path d="M12 5.5v13M5.5 12h13" stroke="{color}" stroke-width="2.1" stroke-linecap="round"/>
+        </svg>"""
+    if name == "zoom_out":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <path d="M5.5 12h13" stroke="{color}" stroke-width="2.1" stroke-linecap="round"/>
+        </svg>"""
+    if name == "fit":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <path d="M4 9V6.2A2.2 2.2 0 0 1 6.2 4H9" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M15 4h2.8A2.2 2.2 0 0 1 20 6.2V9" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M20 15v2.8a2.2 2.2 0 0 1-2.2 2.2H15" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M9 20H6.2A2.2 2.2 0 0 1 4 17.8V15" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="8.8" y="8.8" width="6.4" height="6.4" rx="1.2" fill="{fill}" stroke="{color}" stroke-width="1.4"/>
+        </svg>"""
+    if name == "history":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="7.8" fill="{fill}" stroke="none"/>
+          <path d="M4.3 12A7.8 7.8 0 1 1 6.6 17.5" stroke="{color}" stroke-width="1.85" stroke-linecap="round"/>
+          <path d="M4 7.6v4.6h4.6" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M12 8.2v4.1l2.8 1.7" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>"""
+    if name == "panel_close":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="4" width="18" height="16" rx="2.6" stroke="{color}" stroke-width="1.75"/>
+          <rect x="3.9" y="4.9" width="5.6" height="14.2" rx="1.6" fill="{fill}" stroke="none"/>
+          <path d="M9.6 4.4v15.2" stroke="{color}" stroke-width="1.65"/>
+          <path d="M15.8 9.2L13 12l2.8 2.8" stroke="{color}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>"""
+    if name == "panel_open":
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <rect x="3" y="4" width="18" height="16" rx="2.6" stroke="{color}" stroke-width="1.75"/>
+          <path d="M9.6 4.4v15.2" stroke="{color}" stroke-width="1.65"/>
+          <path d="M13.2 9.2L16 12l-2.8 2.8" stroke="{color}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>"""
+    return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"></svg>'
+
+
+def _icon_pixmap(name: str, color: str, accent: str, fill: str) -> QPixmap:
+    """Render SVG vector icon at 3x DPR for crisp Windows high-DPI displays."""
+    svg = _svg_icon(name, color, accent, fill)
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    pixmap = QPixmap(72, 72)
+    pixmap.setDevicePixelRatio(3.0)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    renderer.render(painter, QRectF(0, 0, 24, 24))
+    painter.end()
     return pixmap
 
 
 def studio_icon(name: str, theme: str = "dark") -> QIcon:
     icon = QIcon()
-    base = "#354861" if theme == "light" else "#d6e2f3"
-    disabled = "#a9b5c6" if theme == "light" else "#697586"
-    accent = "#315eab" if theme == "light" else "#96c6ff"
-    for state, normal in ((QIcon.State.Off, base), (QIcon.State.On, "#ffffff")):
-        icon.addPixmap(_icon_pixmap(name, normal), QIcon.Mode.Normal, state)
-        icon.addPixmap(_icon_pixmap(name, disabled), QIcon.Mode.Disabled, state)
-        icon.addPixmap(_icon_pixmap(name, "#ffffff" if state == QIcon.State.On else accent),
-                       QIcon.Mode.Active, state)
-        icon.addPixmap(_icon_pixmap(name, normal), QIcon.Mode.Selected, state)
+    light = theme == "light"
+    base = "#34455e" if light else "#d8e4f5"
+    disabled = "#a3afbf" if light else "#616e80"
+    accent_hover = "#2f74ff" if light else "#8cc2ff"
+    badge_normal = "#e05263" if light else "#d95768"
+    badge_hover = "#c93b4b" if light else "#f06878"
+    badge_disabled = "#b9c2cf" if light else "#4a5361"
+    undo_accent = "#2f74ff" if light else "#60a5fa"
+    fill_off = "rgba(52,69,94,0.10)" if light else "rgba(216,228,245,0.12)"
+    fill_active = "rgba(47,116,255,0.15)" if light else "rgba(140,194,255,0.18)"
+    fill_on = "rgba(255,255,255,0.22)"
+    fill_disabled = "rgba(128,128,128,0.06)"
+
+    def badge_for(color_mode):
+        if name == "undo_point":
+            return undo_accent if color_mode == "normal" else (accent_hover if color_mode == "active" else disabled)
+        return badge_normal if color_mode == "normal" else (badge_hover if color_mode == "active" else badge_disabled)
+
+    for state, normal, fill_n in (
+        (QIcon.State.Off, base, fill_off),
+        (QIcon.State.On, "#ffffff", fill_on),
+    ):
+        icon.addPixmap(_icon_pixmap(name, normal, badge_for("normal"), fill_n), QIcon.Mode.Normal, state)
+        icon.addPixmap(_icon_pixmap(name, disabled, badge_for("disabled"), fill_disabled), QIcon.Mode.Disabled, state)
+        active_color = "#ffffff" if state == QIcon.State.On else accent_hover
+        active_fill = fill_on if state == QIcon.State.On else fill_active
+        icon.addPixmap(_icon_pixmap(name, active_color, badge_for("active"), active_fill), QIcon.Mode.Active, state)
+        icon.addPixmap(_icon_pixmap(name, normal, badge_for("normal"), fill_n), QIcon.Mode.Selected, state)
     return icon
 
 

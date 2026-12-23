@@ -31,7 +31,6 @@
     <Compile Include="core\worker.py" />
     <Compile Include="core\task_scheduler.py" />
     <Compile Include="core\restore.py" />
-    <Compile Include="core\history.py" />
     <Compile Include="core\task_manager.py" />
     <Compile Include="core\__init__.py" />
     <Compile Include="ui\main_window.py" />
@@ -40,11 +39,12 @@
     <Compile Include="main.py" />
     <Compile Include="ui\preview_360_widget.py" />
     <Compile Include="ui\preview_loader.py" />
-    <Compile Include="ui\history_dialog.py" />
+    <Compile Include="ui\restore_dialog.py" />
     <Compile Include="ui\prompt_canvas.py" />
     <Compile Include="ui\settings_dialog.py" />
     <Compile Include="ui\styles.py" />
     <Compile Include="ui\effects.py" />
+    <Compile Include="ui\frame_dial.py" />
     <Compile Include="ui\__init__.py" />
   </ItemGroup>
   <ItemGroup>

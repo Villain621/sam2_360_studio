@@ -3,13 +3,13 @@ from typing import List, Optional
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-   QComboBox,
    QHBoxLayout,
    QLabel,
    QSlider,
    QVBoxLayout,
    QWidget,
 )
+from ui.frame_dial import FrameDial
 from ui.preview_loader import PreviewLoader
 
 class SplitCompareCanvas(QWidget):
@@ -105,13 +105,9 @@ class CompareSliderWidget(QWidget):
        self._processed_paths: List[Path] = []
        self._language = "zh-CN"
        layout = QVBoxLayout(self)
-       top_bar = QHBoxLayout()
-       self.frame_label = QLabel("对比帧:")
-       top_bar.addWidget(self.frame_label)
-       self.frame_combo = QComboBox()
-       self.frame_combo.currentIndexChanged.connect(self._load_selected_pair)
-       top_bar.addWidget(self.frame_combo, 1)
-       layout.addLayout(top_bar)
+       self.frame_dial = FrameDial(label_zh="对比帧", label_en="Frame", show_marks_hint=False)
+       self.frame_dial.currentIndexChanged.connect(self._load_selected_pair)
+       layout.addWidget(self.frame_dial)
        self.canvas = SplitCompareCanvas()
        self.loader = PreviewLoader(self, capacity=2, offsets=(0,))
        self.loader.ready.connect(self._display_pair)
@@ -128,11 +124,14 @@ class CompareSliderWidget(QWidget):
        layout.addLayout(slider_row)
    def set_language(self, language: str) -> None:
        self._language = language
-       self.frame_label.setText("Frame:" if language == "en" else "对比帧:")
+       self.frame_dial.set_language(language)
        self.split_label.setText("Split position:" if language == "en" else "分割位置:")
        self.canvas.set_language(language)
    def set_theme(self, theme: str) -> None:
+       self.frame_dial.set_theme(theme)
        self.canvas.set_theme(theme)
+   def set_motion_enabled(self, enabled: bool) -> None:
+       self.frame_dial.set_motion_enabled(enabled)
    def showEvent(self, event):
        super().showEvent(event)
        self.loader.set_active(True)
@@ -144,12 +143,7 @@ class CompareSliderWidget(QWidget):
    def load_results(self, backup_dir: str, processed_paths: List[str]) -> None:
        self._backup_dir = Path(backup_dir)
        self._processed_paths = [Path(p) for p in processed_paths]
-       self.frame_combo.blockSignals(True)
-       self.frame_combo.clear()
-       count = len(self._processed_paths)
-       self.frame_combo.addItems([f"[{i+1}/{count}] {p.name}"
-                                  for i, p in enumerate(self._processed_paths)])
-       self.frame_combo.blockSignals(False)
+       self.frame_dial.reset(self._processed_paths)
        self.canvas.message = ""
        self.canvas.setToolTip("")
        self.canvas.set_images(None, None)

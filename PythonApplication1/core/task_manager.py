@@ -10,7 +10,6 @@ from config import ProcessConfig
 from core.task_scheduler import ACTIVE, GPUStats, GIB, TaskQueue
 from core.worker import BatchProcessWorker
 from core.restore import restore_images
-from core.history import History
 
 
 class RestoreWorker(QThread):
@@ -30,19 +29,14 @@ class RestoreWorker(QThread):
 
 class BatchTaskManager(QObject):
     restore_finished = Signal(int, str)
-    history_changed = Signal()
-    history_error = Signal(str)
     task_changed = Signal(int)
     task_added = Signal(int)
     task_removed = Signal(int)
     queue_changed = Signal()
 
-    def __init__(self, parent=None, worker_factory=BatchProcessWorker, device=None, stats_provider=None, history_path=":memory:"):
+    def __init__(self, parent=None, worker_factory=BatchProcessWorker, device=None, stats_provider=None):
         super().__init__(parent)
         self.queue = TaskQueue()
-        self.history = History(history_path)
-        self.queue.next_id = self.history.db.execute("SELECT COALESCE(MAX(id),0)+1 FROM tasks").fetchone()[0]
-        self._historic = set()
         self.worker_factory = worker_factory
         self._workers = {}
         self._restores = {}
@@ -78,7 +72,7 @@ class BatchTaskManager(QObject):
 
     @property
     def has_active_tasks(self):
-        return bool(self._workers or self.queue.active())
+        return bool(self._workers or self._restores or self.queue.active())
 
     @property
     def running_count(self):
@@ -96,11 +90,6 @@ class BatchTaskManager(QObject):
         if self._closing:
             raise RuntimeError("程序正在中止所有任务。")
         task = self.queue.submit(config, expected)
-        # Assign the persistent ID before publishing the task to Qt.
-        self.tasks.pop(task.id)
-        task.id = self.history.register(task)
-        self.queue.next_id = task.id + 1
-        self.tasks[task.id] = task
         self._log(task.id, f"提交任务：{task.directory}；{len(task.files)} 张图片")
         self.task_added.emit(task.id)
         self.dispatch()
@@ -110,14 +99,6 @@ class BatchTaskManager(QObject):
         task = self.tasks.get(task_id)
         if task is not None:
             task.logs.append(f"[{datetime.now():%H:%M:%S}] {message}")
-
-    def _record(self, task):
-        try:
-            self.history.save(task)
-        except Exception as exc:
-            self._log(task.id, f"历史记录保存失败：{exc}")
-            self.history_error.emit(str(exc))
-        self.history_changed.emit()
 
     def _notify(self, task_id):
         self.task_changed.emit(task_id)
@@ -135,15 +116,7 @@ class BatchTaskManager(QObject):
                     pending.stage = reason
                     self._notify(pending.id)
                 break
-            try:
-                self.history.started(task)
-            except Exception as exc:
-                task.status, task.stage, task.error = "failed", "任务日志不可写", str(exc)
-                self._record(task)
-                self._notify(task.id)
-                continue
             self.queue.mark_started(task)
-            self.history_changed.emit()
             if reason:
                 self._log(task.id, reason)
             try:
@@ -160,7 +133,6 @@ class BatchTaskManager(QObject):
                 self._workers.pop(task.id, None)
                 task.status, task.stage, task.error = "failed", "启动失败", str(exc)
                 self._log(task.id, str(exc))
-                self._record(task)
             # Also refresh older results which may now be superseded.
             for record in self.tasks.values():
                 if record.directory_key == task.directory_key:
@@ -174,7 +146,6 @@ class BatchTaskManager(QObject):
         if task.status == "queued":
             task.status, task.stage = "cancelled", "排队任务已取消"
             self._log(task_id, task.stage)
-            self._record(task)
         elif task.status == "running":
             task.status, task.stage = "cancelling", "正在安全停止"
             self._workers[task_id].cancel()
@@ -190,7 +161,6 @@ class BatchTaskManager(QObject):
             if task.status == "queued":
                 task.status, task.stage = "cancelled", "排队任务已取消"
                 self._log(task.id, task.stage)
-                self._record(task)
                 self._notify(task.id)
         for task in list(self.tasks.values()):
             if task.status == "running":
@@ -198,22 +168,6 @@ class BatchTaskManager(QObject):
 
     def can_restore(self, task_id):
         return not self._closing and task_id not in self._workers and self.queue.can_restore(task_id)
-
-    def restore_history(self, task_id):
-        record = self.history.load(task_id)
-        if task_id not in self.tasks:
-            self._historic.add(task_id)
-            self.tasks[task_id] = record
-        try:
-            self.restore(task_id)
-        except Exception:
-            self._forget_historic(task_id)
-            raise
-
-    def _forget_historic(self, task_id):
-        if task_id in self._historic and task_id not in self._restores:
-            self._historic.remove(task_id)
-            self.tasks.pop(task_id, None)
 
     def restore(self, task_id):
         if not self.can_restore(task_id):
@@ -246,17 +200,17 @@ class BatchTaskManager(QObject):
             task.progress = 100
             self._log(task.id, task.stage + "，备份保留于 " + task.backup_dir)
         worker.deleteLater()
-        self._record(task)
         self._notify(task.id)
         self.restore_finished.emit(task.id, worker.error)
-        self._forget_historic(task.id)
 
     def remove(self, task_id):
-        if task_id in self._workers:
-            return
+        if task_id in self._workers or task_id in self._restores:
+            return False
         if self.queue.remove(task_id):
             self.task_removed.emit(task_id)
             self.queue_changed.emit()
+            return True
+        return False
 
     def _sender_task(self):
         worker = self.sender()
@@ -317,6 +271,5 @@ class BatchTaskManager(QObject):
             task.status, task.stage = "failed", "工作线程异常退出"
             self._log(task.id, task.stage)
         worker.deleteLater()
-        self._record(task)
         self._notify(task.id)
         self.dispatch()

@@ -2,8 +2,8 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 import numpy as np
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRect, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QWidget
 
 from config import KeyframePrompt
@@ -26,12 +26,16 @@ class PromptCanvasWidget(QWidget):
 
     MODE_BOX = "box"
     MODE_POINT = "point"
+    MIN_ZOOM = 0.25
+    MAX_ZOOM = 8.0
 
     prompts_changed = Signal()
+    zoom_changed = Signal(float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(420, 320)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._pixmap: Optional[QPixmap] = None
         self._orig_w = 0
         self._orig_h = 0
@@ -42,6 +46,13 @@ class PromptCanvasWidget(QWidget):
         self._mode: str = self.MODE_BOX
         self.setCursor(Qt.CrossCursor)
 
+        self._zoom: float = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self._panning = False
+        self._pan_start = QPointF()
+        self._pan_origin = QPointF()
+        self._space_down = False
+
         self.points: List[Tuple[float, float]] = []
         self.labels: List[int] = []
         self.box: Optional[Tuple[float, float, float, float]] = None  # (x1, y1, x2, y2)
@@ -50,6 +61,58 @@ class PromptCanvasWidget(QWidget):
         self._dragging_box = False
         self._drag_start = QPoint()
         self._drag_curr = QPoint()
+
+    @property
+    def zoom(self) -> float:
+        return self._zoom
+
+    def _default_cursor(self):
+        if self._space_down:
+            return Qt.CursorShape.OpenHandCursor
+        return Qt.CursorShape.CrossCursor if self._mode == self.MODE_BOX else Qt.CursorShape.PointingHandCursor
+
+    def set_zoom(self, value: float, anchor: Optional[QPointF] = None) -> None:
+        new_zoom = max(self.MIN_ZOOM, min(self.MAX_ZOOM, float(value)))
+        if abs(new_zoom - self._zoom) < 1e-4:
+            return
+        old_rect = self._compute_draw_rect()
+        if anchor is None:
+            anchor = QPointF(self.width() * 0.5, self.height() * 0.5)
+        if old_rect.width() > 0 and old_rect.height() > 0:
+            rel_x = (anchor.x() - old_rect.x()) / old_rect.width()
+            rel_y = (anchor.y() - old_rect.y()) / old_rect.height()
+        else:
+            rel_x = rel_y = 0.5
+
+        self._zoom = new_zoom
+        if new_zoom <= 1.0 + 1e-4:
+            self._pan = QPointF(0.0, 0.0)
+        elif old_rect.width() > 0 and old_rect.height() > 0:
+            fit = self._pixmap.size().scaled(self.size(), Qt.KeepAspectRatio)
+            new_w = fit.width() * self._zoom
+            new_h = fit.height() * self._zoom
+            new_x = anchor.x() - rel_x * new_w
+            new_y = anchor.y() - rel_y * new_h
+            self._pan = QPointF(
+                (new_x + new_w * 0.5) - self.width() * 0.5,
+                (new_y + new_h * 0.5) - self.height() * 0.5,
+            )
+        self.zoom_changed.emit(self._zoom)
+        self.update()
+
+    def zoom_in(self, anchor: Optional[QPointF] = None) -> None:
+        self.set_zoom(self._zoom * 1.25, anchor=anchor)
+
+    def zoom_out(self, anchor: Optional[QPointF] = None) -> None:
+        self.set_zoom(self._zoom / 1.25, anchor=anchor)
+
+    def reset_zoom(self) -> None:
+        changed = abs(self._zoom - 1.0) >= 1e-4
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        if changed:
+            self.zoom_changed.emit(self._zoom)
+        self.update()
 
     def set_theme(self, theme: str) -> None:
         self._theme = theme
@@ -62,12 +125,15 @@ class PromptCanvasWidget(QWidget):
     def set_mode(self, mode: str) -> None:
         self._mode = mode
         self._dragging_box = False
-        self.setCursor(Qt.CrossCursor if mode == self.MODE_BOX else Qt.PointingHandCursor)
+        self.setCursor(self._default_cursor())
         self.update()
 
     def load_frame(self, image_path: Path, prompt: Optional[KeyframePrompt] = None) -> None:
         rgb = load_image_rgb(image_path)
-        self._orig_h, self._orig_w = rgb.shape[:2]
+        new_h, new_w = rgb.shape[:2]
+        if (new_h, new_w) != (self._orig_h, self._orig_w):
+            self._pan = QPointF(0.0, 0.0)
+        self._orig_h, self._orig_w = new_h, new_w
         self._pixmap = numpy_rgb_to_qpixmap(rgb)
         self.set_prompt(prompt or KeyframePrompt(), emit_signal=False)
 
@@ -119,10 +185,14 @@ class PromptCanvasWidget(QWidget):
     def _compute_draw_rect(self) -> QRect:
         if self._pixmap is None or self._pixmap.isNull():
             return QRect()
-        scaled = self._pixmap.size().scaled(self.size(), Qt.KeepAspectRatio)
-        x = (self.width() - scaled.width()) // 2
-        y = (self.height() - scaled.height()) // 2
-        return QRect(x, y, scaled.width(), scaled.height())
+        fit = self._pixmap.size().scaled(self.size(), Qt.KeepAspectRatio)
+        scaled_w = max(1, int(round(fit.width() * self._zoom)))
+        scaled_h = max(1, int(round(fit.height() * self._zoom)))
+        cx = self.width() * 0.5 + self._pan.x()
+        cy = self.height() * 0.5 + self._pan.y()
+        x = int(round(cx - scaled_w * 0.5))
+        y = int(round(cy - scaled_h * 0.5))
+        return QRect(x, y, scaled_w, scaled_h)
 
     def _clamp_to_rect(self, pt: QPoint, rect: QRect) -> QPoint:
         cx = max(rect.left(), min(pt.x(), rect.right()))
@@ -141,8 +211,50 @@ class PromptCanvasWidget(QWidget):
         py = int(rect.y() + (iy / max(1, self._orig_h)) * rect.height())
         return QPoint(px, py)
 
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._pixmap is None or self._orig_w == 0:
+            event.ignore()
+            return
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if delta > 0:
+            self.zoom_in(anchor=event.position())
+        elif delta < 0:
+            self.zoom_out(anchor=event.position())
+        event.accept()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_down = True
+            if not self._panning:
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            self._space_down = False
+            if not self._panning:
+                self.setCursor(self._default_cursor())
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        self._space_down = False
+        self._panning = False
+        self.setCursor(self._default_cursor())
+        super().focusOutEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self._pixmap is None or self._orig_w == 0:
+            return
+
+        if event.button() == Qt.MiddleButton or (self._space_down and event.button() == Qt.LeftButton):
+            self._panning = True
+            self._pan_start = event.position()
+            self._pan_origin = QPointF(self._pan)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
 
         rect = self._compute_draw_rect()
@@ -173,12 +285,21 @@ class PromptCanvasWidget(QWidget):
             self.update()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._panning:
+            delta = event.position() - self._pan_start
+            self._pan = self._pan_origin + delta
+            self.update()
+            return
         if self._dragging_box and self._pixmap is not None:
             rect = self._compute_draw_rect()
             self._drag_curr = self._clamp_to_rect(event.position().toPoint(), rect)
             self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._panning and event.button() in (Qt.MiddleButton, Qt.LeftButton):
+            self._panning = False
+            self.setCursor(self._default_cursor())
+            return
         if self._dragging_box and event.button() == Qt.LeftButton:
             self._dragging_box = False
             rect = self._compute_draw_rect()
@@ -208,6 +329,8 @@ class PromptCanvasWidget(QWidget):
             return
 
         self._draw_rect = self._compute_draw_rect()
+        if self._zoom < 3.0:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         painter.drawPixmap(self._draw_rect, self._pixmap)
 
         # 1. 绘制已确定的 Bounding Box

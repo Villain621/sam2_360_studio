@@ -75,3 +75,86 @@ def restore_images(directory, backup_dir, replacements):
     finally:
         if not keep:
             shutil.rmtree(work, ignore_errors=True)
+
+
+def list_backup_folders(directory, extensions):
+    """Return immediate subdirectories containing at least one supported image, newest first."""
+    root = Path(directory)
+    if not root.is_dir():
+        return []
+    found = []
+    for child in root.iterdir():
+        if not child.is_dir() or child.is_symlink():
+            continue
+        images = [p for p in child.iterdir() if p.is_file() and not p.is_symlink() and p.suffix.lower() in extensions]
+        if images:
+            found.append((child.stat().st_mtime, child, len(images)))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [(path, count, mtime) for mtime, path, count in found]
+
+
+def restore_from_backup_folder(backup_dir, extensions, target_dir=None, remove_backup=True):
+    """Restore original images from a backup folder, then remove the backup after verification."""
+    backup = Path(backup_dir).resolve()
+    target = Path(target_dir).resolve() if target_dir else backup.parent
+    if not backup.is_dir() or not target.is_dir() or backup == target:
+        raise ValueError("备份目录或目标目录无效")
+    sources = sorted(
+        (p for p in backup.iterdir() if p.is_file() and not p.is_symlink() and p.suffix.lower() in extensions),
+        key=lambda p: p.name.lower(),
+    )
+    if not sources:
+        raise ValueError("所选备份目录中没有支持的图片文件")
+    work = Path(tempfile.mkdtemp(prefix=".sam2-restore-", dir=target))
+    staged = work / "originals"
+    rollback = work / "previous"
+    staged.mkdir()
+    rollback.mkdir()
+    keep = False
+    committed = []
+    had_existing = {}
+    expected_digests = {}
+    try:
+        for src in sources:
+            src_digest = digest(src)
+            expected_digests[src.name] = src_digest
+            dst_staged = staged / src.name
+            shutil.copy2(src, dst_staged)
+            _verify(dst_staged, src_digest)
+            cur = target / src.name
+            if cur.exists():
+                if cur.is_symlink() or not cur.is_file():
+                    raise ValueError(f"目标路径异常：{cur}")
+                shutil.copy2(cur, rollback / src.name)
+                had_existing[src.name] = True
+            else:
+                had_existing[src.name] = False
+        try:
+            for src in sources:
+                os.replace(staged / src.name, target / src.name)
+                committed.append(src.name)
+            for name in committed:
+                _verify(target / name, expected_digests[name])
+        except Exception as exc:
+            for name in reversed(committed):
+                try:
+                    cur = target / name
+                    if had_existing[name]:
+                        os.replace(rollback / name, cur)
+                    else:
+                        cur.unlink(missing_ok=True)
+                except Exception:
+                    keep = True
+            if keep:
+                raise RuntimeError(f"回滚未完成，请检查原图备份和暂存目录 {work}") from exc
+            raise
+        if remove_backup:
+            # Remove the backup folder only after every restored file is verified.
+            entries = list(backup.iterdir())
+            restored_names = {src.name for src in sources}
+            if all(p.is_file() and p.name in restored_names for p in entries):
+                shutil.rmtree(backup)
+        return committed
+    finally:
+        if not keep:
+            shutil.rmtree(work, ignore_errors=True)

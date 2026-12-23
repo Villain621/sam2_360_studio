@@ -12,7 +12,6 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 # UI smoke test doesn't initialise torch, SAM2 or model weights.
 class FakeTaskManager(QObject):
-    history_error = Signal(str)
     restore_finished = Signal(int, str)
     def can_restore(self, task_id): return False
     task_added=Signal(int); task_changed=Signal(int); task_removed=Signal(int); queue_changed=Signal()
@@ -40,13 +39,21 @@ with tempfile.TemporaryDirectory() as tmp:
     for idx in range(3):
         w.tabs.setCurrentIndex(idx); app.processEvents()
         p=w.settings_btn.mapTo(w,w.settings_btn.rect().bottomRight())
-        print("tab",idx,"settings",p.x(),p.y(),"footer",w._preview_footers[idx].indexOf(w.settings_btn))
-        assert w._preview_footers[idx].indexOf(w.settings_btn)>=0
+        print("tab",idx,"settings",p.x(),p.y(),"bottom_bar",w.bottom_bar.isAncestorOf(w.settings_btn))
+        assert w.bottom_bar.isAncestorOf(w.settings_btn)
+        assert w.bottom_bar.isAncestorOf(w.log_btn)
+        assert w.bottom_bar.isAncestorOf(w.queue_status_label)
+        assert w.bottom_bar.isAncestorOf(w.device_status_label)
         assert p.x()>w.width()-60 and p.y()>w.height()-60
-        assert all(w._preview_footers[j].indexOf(w.settings_btn)<0 for j in range(3) if j!=idx)
         assert not w.grab().isNull()
+    assert w.start_btn.text()=="添加到队列"
+    assert not w.log_drawer.isVisible()
+    w.log_btn.click(); QTest.qWait(260)
+    assert w.log_drawer.isVisible() and w.log_drawer.height()>=180
+    w.log_drawer_close_btn.click(); QTest.qWait(260)
+    assert not w.log_drawer.isVisible() and not w.log_btn.isChecked()
     w.tabs.setCurrentIndex(0); app.processEvents()
-    orig=w.keyframe_combo.mapTo(w,w.keyframe_combo.rect().center())
+    orig=w.frame_dial.mapTo(w,w.frame_dial.rect().center())
     for b in (w.clear_box_btn,w.undo_pt_btn,w.clear_cur_btn,w.clear_all_btn):
         assert b.text()=="" and not b.icon().isNull() and b.toolTip()
         pos=b.mapTo(w,b.rect().center())
@@ -62,11 +69,14 @@ with tempfile.TemporaryDirectory() as tmp:
     w.undo_pt_btn.click(); assert len(w.prompt_canvas.points)==1
     w.clear_cur_btn.click(); assert not w._keyframe_prompts
     w.prompt_canvas.set_prompt(KeyframePrompt(points=[(15.0,15.0)],labels=[1]))
-    w.keyframe_combo.setCurrentIndex(1)
+    assert 0 in w.frame_dial._marks
+    w.frame_dial.setCurrentIndex(1)
     w.prompt_canvas.set_prompt(KeyframePrompt(points=[(20.0,20.0)],labels=[1]))
-    assert len(w._keyframe_prompts)==2
-    w.clear_all_btn.click(); assert not w._keyframe_prompts
+    assert len(w._keyframe_prompts)==2 and w.frame_dial._marks=={0,1}
+    w.clear_all_btn.click(); assert not w._keyframe_prompts and not w.frame_dial._marks
     w._apply_language("en"); w._apply_theme("light"); app.processEvents()
+    assert w.start_btn.text()=="Add to Queue"
+    assert w.log_btn.text()=="Run Log"
     assert w.clear_all_btn.toolTip()=="Clear all frames"
     assert w.mode_box_btn.text()=="Box Mode"
     assert not w.grab().isNull()
