@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Dict, List
 import numpy as np
 import cv2
+import torch
 from PySide6.QtCore import QThread, Signal
 from config import ProcessConfig
 from core.file_manager import (
@@ -18,6 +19,7 @@ from core.image_processor import (
 )
 from core.sam2_tracker import SAM2SequenceTracker
 from core.vitmatte_refiner import ViTMatteRefiner
+from core.task_scheduler import validate_sequence
 
 class BatchProcessWorker(QThread):
    """后台批处理工作线程：负责备份、SAM 2 追踪、全局裁剪计算及覆盖写出。"""
@@ -26,18 +28,32 @@ class BatchProcessWorker(QThread):
    finished_signal = Signal(str, list)         # (backup_dir_str, processed_paths_str_list)
    error_signal = Signal(str)
    stopped_signal = Signal()
-   def __init__(self, config: ProcessConfig, tracker: SAM2SequenceTracker, parent=None):
+   cancelled_signal = Signal(str)
+   def __init__(self, config: ProcessConfig, tracker: SAM2SequenceTracker = None, parent=None, *, expected_files=None, device=None):
        super().__init__(parent)
        self.config = config
        self.tracker = tracker
+       self.expected_files = expected_files
+       self.device = device
        self._cancelled = False
    def cancel(self):
        self._cancelled = True
        self.log_signal.emit("收到中止请求，正在安全停止...")
    def run(self):
+       backup_dir = None
+       matte_refiner = None
        try:
+           if self._cancelled:
+               self.cancelled_signal.emit("任务已取消（原图未被修改）。")
+               return
+           if self.expected_files is not None:
+               validate_sequence(self.config.input_dir, self.expected_files)
+               image_paths = [entry.path for entry in self.expected_files]
+           else:
+               image_paths = scan_image_sequence(self.config.input_dir)
+           if self.tracker is None:
+               self.tracker = SAM2SequenceTracker(device=self.device)
            self.tracker.log = self.log_signal.emit
-           image_paths = scan_image_sequence(self.config.input_dir)
            total = len(image_paths)
            if total == 0:
                raise RuntimeError("选定目录中未找到支持的图片文件。")
@@ -47,7 +63,7 @@ class BatchProcessWorker(QThread):
            backup_dir = create_timestamp_backup(self.config.input_dir, image_paths)
            self.log_signal.emit(f"原图已无损备份至: {backup_dir}")
            if self._cancelled:
-               self.error_signal.emit("任务已取消（原图未被修改）。")
+               self.cancelled_signal.emit("任务已取消（原图未被修改）。")
                return
            # 2. Pass 1: SAM 2 Video Predictor 全序列追踪 (进度占比: 5% -> 65%)
            def _on_track_progress(stage_name: str, cur: int, tot: int):
@@ -64,8 +80,9 @@ class BatchProcessWorker(QThread):
                is_cancelled_cb=lambda: self._cancelled,
            )
            if self._cancelled:
-               self.error_signal.emit("任务已取消（原图未被修改）。")
+               self.cancelled_signal.emit("任务已取消（原图未被修改）。")
                return
+           self.tracker.unload_model()
            # 3. 掩码微清理与全局边界框计算 (进度占比: 65% -> 72%)
            self.progress_signal.emit(66, "正在优化掩码并计算全局边界框...")
            refined_masks: Dict[int, np.ndarray] = {}
@@ -76,13 +93,14 @@ class BatchProcessWorker(QThread):
            )
            for idx in range(total):
                if self._cancelled:
-                   self.error_signal.emit("任务已取消（原图未被修改）。")
+                   self.cancelled_signal.emit("任务已取消（原图未被修改）。")
                    return
                if idx not in raw_masks:
                    raise RuntimeError(f"第 {idx + 1} 帧 ({image_paths[idx].name}) 缺失追踪掩码。")
                refined_masks[idx] = refine_mask_binary(
                    raw_masks[idx], fill_small_holes=self.config.fill_small_holes
                )
+           del raw_masks
            global_transform = None
            if not self.config.keep_original_size:
                bbox_masks = refined_masks
@@ -101,6 +119,7 @@ class BatchProcessWorker(QThread):
                    target_height=self.config.target_height,
                    margin_ratio=self.config.margin_ratio,
                )
+               del bbox_masks
                self.log_signal.emit(
                    f"全局并集边界框: X=[{global_transform.global_xmin}, {global_transform.global_xmax}], "
                    f"Y=[{global_transform.global_ymin}, {global_transform.global_ymax}], "
@@ -113,7 +132,7 @@ class BatchProcessWorker(QThread):
            matte_available = True
            for idx, img_path in enumerate(image_paths):
                if self._cancelled:
-                   self.error_signal.emit(
+                   self.cancelled_signal.emit(
                        f"任务中途取消。已备份的完整原图位于: {backup_dir}"
                    )
                    return
@@ -131,6 +150,8 @@ class BatchProcessWorker(QThread):
                            tile_overlap=self.config.vitmatte_tile_overlap,
                        )
                    except Exception as exc:
+                       if isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in str(exc).lower():
+                           raise RuntimeError(f"GPU 显存不足: {exc}") from exc
                        matte_available = False
                        self.log_signal.emit(
                            f"警告: 第 {idx + 1} 帧 ViTMatte 精修失败，后续帧将使用 SAM 掩码: {exc}"
@@ -151,6 +172,9 @@ class BatchProcessWorker(QThread):
                    )
                else:
                    final_img = composited
+               if self._cancelled:
+                   self.cancelled_signal.emit(f"任务中途取消。已备份的完整原图位于: {backup_dir}")
+                   return
                save_image_rgb(final_img, img_path, jpeg_quality=self.config.jpeg_quality)
                processed_paths.append(str(img_path))
                pct = 72 + int(((idx + 1) / total) * 28)
@@ -159,8 +183,14 @@ class BatchProcessWorker(QThread):
            self.log_signal.emit(f"批处理成功！共覆写 {total} 张图片，原始备份位于: {backup_dir}")
            self.finished_signal.emit(str(backup_dir), processed_paths)
        except Exception as exc:
-           self.error_signal.emit(f"处理失败: {exc}")
+           backup_info = f"；原图备份位于: {backup_dir}" if backup_dir else ""
+           self.error_signal.emit(f"处理失败: {exc}{backup_info}")
        finally:
+           if matte_refiner is not None:
+               matte_refiner.model = None
+               matte_refiner.processor = None
+           if self.tracker is not None:
+               self.tracker.unload_model()
            self.stopped_signal.emit()
 
 

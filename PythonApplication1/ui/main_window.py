@@ -1,4 +1,5 @@
 from datetime import datetime
+from collections import deque
 from pathlib import Path
 import sys
 from typing import Dict, List, Optional
@@ -24,14 +25,16 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QHeaderView,
     QVBoxLayout,
     QWidget,
 )
 
 from config import KeyframePrompt, LOCAL_CFG_MAP, ProcessConfig, SAM2_HF_MODELS
-from core.file_manager import scan_image_sequence
-from core.sam2_tracker import SAM2SequenceTracker
-from core.worker import BatchProcessWorker
+from core.task_manager import BatchTaskManager
+from core.task_scheduler import ACTIVE, TERMINAL, capture_sequence
 from ui.compare_widget import CompareSliderWidget
 from ui.preview_360_widget import Preview360Widget
 from ui.prompt_canvas import PromptCanvasWidget
@@ -79,8 +82,13 @@ class MainWindow(QMainWindow):
 
         self._image_paths: List[Path] = []
         self._keyframe_prompts: Dict[int, KeyframePrompt] = {}
-        self._tracker = SAM2SequenceTracker()
-        self._worker: Optional[BatchProcessWorker] = None
+        self._loaded_files = ()
+        self._manager = BatchTaskManager(self)
+        self._task_rows = {}
+        self._general_logs = deque(maxlen=1000)
+        self._shown_logs = None
+        self._viewed_task_id = None
+        self._closing_tasks = False
         self._settings = QSettings("SAM2 360 Studio", "SAM2 360 Studio")
         self._applied_language = "zh-CN"
         self._applied_theme = "dark"
@@ -89,6 +97,10 @@ class MainWindow(QMainWindow):
         self._committed_settings = {}
         self.settings_dialog = SettingsDialog(self)
         self._build_ui()
+        self._manager.task_added.connect(self._add_task_row)
+        self._manager.task_changed.connect(self._update_task_row)
+        self._manager.task_removed.connect(self._remove_task_row)
+        self._manager.queue_changed.connect(self._refresh_queue_summary)
         self._text_translations = {}
         self._placeholder_translations = {}
         self._title_translations = {}
@@ -194,12 +206,7 @@ class MainWindow(QMainWindow):
         self.settings_dialog.cancel_button.setText("Cancel" if language == "en" else "取消")
         self.compare_widget.set_language(language)
         self.preview_360_widget.set_language(language)
-        if self._worker and self._worker.isRunning():
-            self.start_btn.setText("Cancel" if language == "en" else "中止")
-        else:
-            self.start_btn.setText(
-                "Start Batch Processing" if language == "en" else "开始批量处理"
-            )
+        self._translate_task_controls()
 
     def _apply_theme(self, theme: str) -> None:
         self._applied_theme = theme
@@ -266,6 +273,12 @@ class MainWindow(QMainWindow):
             "目标尺寸:": "Target size:",
             "全局四周留白:": "Global margin:",
             "开始批量处理": "Start Batch Processing",
+            "提交处理任务": "Submit Task",
+            "任务队列": "Task Queue",
+            "取消任务": "Cancel Task",
+            "查看结果": "View Results",
+            "清除记录": "Clear Record",
+            "取消全部": "Cancel All",
             "中止": "Cancel",
             "就绪": "Ready",
             "运行日志": "Run Log",
@@ -357,6 +370,7 @@ class MainWindow(QMainWindow):
         )
         self.compare_widget.set_language(language)
         self.preview_360_widget.set_language(language)
+        self._translate_task_controls()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -388,6 +402,7 @@ class MainWindow(QMainWindow):
 
         path_row = QHBoxLayout()
         self.input_dir_edit = QLineEdit()
+        self.input_dir_edit.setReadOnly(True)
         self.input_dir_edit.setPlaceholderText("选择 360° 产品序列图片目录...")
         self.browse_btn = QPushButton("选择目录")
         self.browse_btn.clicked.connect(self._choose_input_dir)
@@ -485,13 +500,9 @@ class MainWindow(QMainWindow):
 
         # 4. 执行按钮与忙碌指示器
         btn_row = QHBoxLayout()
-        self.start_btn = QPushButton("开始批量处理")
+        self.start_btn = QPushButton("提交处理任务")
         self.start_btn.setObjectName("primaryBtn")
-        self.start_btn.setProperty("zhIdleText", "开始批量处理")
-        self.start_btn.setProperty("enIdleText", "Start Batch Processing")
-        self.start_btn.setProperty("zhBusyText", "中止")
-        self.start_btn.setProperty("enBusyText", "Cancel")
-        self.start_btn.clicked.connect(self._on_process_button_clicked)
+        self.start_btn.clicked.connect(self._submit_task)
         self.busy_indicator = BusyIndicator()
         btn_row.addWidget(self.start_btn, 1)
         btn_row.addWidget(self.busy_indicator, 0, Qt.AlignVCenter)
@@ -501,7 +512,45 @@ class MainWindow(QMainWindow):
         self.status_label.setStyleSheet("color: #9aa4b4;")
         left_layout.addWidget(self.status_label)
 
-        # 5. 操作日志区
+        # Tasks remain visible while annotating another product.
+        self.task_group = QGroupBox("任务队列")
+        task_layout = QVBoxLayout(self.task_group)
+        self.task_tree = QTreeWidget()
+        self.task_tree.setColumnCount(3)
+        self.task_tree.setHeaderLabels(["产品目录", "状态", "进度"])
+        self.task_tree.setRootIsDecorated(False)
+        self.task_tree.setUniformRowHeights(True)
+        self.task_tree.setAlternatingRowColors(True)
+        self.task_tree.setMinimumHeight(140)
+        self.task_tree.setMaximumHeight(230)
+        self.task_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.task_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.task_tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.task_tree.currentItemChanged.connect(self._on_task_selected)
+        self.task_tree.itemDoubleClicked.connect(lambda *_: self._view_task_results())
+        task_layout.addWidget(self.task_tree)
+        self.task_stage_label = QLabel("未选择任务")
+        self.task_stage_label.setWordWrap(True)
+        self.task_stage_label.setMaximumHeight(48)
+        task_layout.addWidget(self.task_stage_label)
+        task_actions = QHBoxLayout()
+        self.task_view_btn = QPushButton("查看结果")
+        self.task_view_btn.clicked.connect(self._view_task_results)
+        self.task_cancel_btn = QPushButton("取消任务")
+        self.task_cancel_btn.clicked.connect(self._cancel_selected_task)
+        self.task_remove_btn = QPushButton("清除记录")
+        self.task_remove_btn.clicked.connect(self._remove_selected_task)
+        for button in (self.task_view_btn, self.task_cancel_btn, self.task_remove_btn):
+            button.setEnabled(False)
+            task_actions.addWidget(button)
+        task_layout.addLayout(task_actions)
+        self.task_cancel_all_btn = QPushButton("取消全部")
+        self.task_cancel_all_btn.setEnabled(False)
+        self.task_cancel_all_btn.clicked.connect(self._cancel_all_tasks)
+        task_layout.addWidget(self.task_cancel_all_btn)
+        left_layout.addWidget(self.task_group)
+
+        # 5. Selected task's log (or general log if no task is selected).
         log_group = QGroupBox("运行日志")
         log_layout = QVBoxLayout(log_group)
         self.log_box = QPlainTextEdit()
@@ -610,7 +659,9 @@ class MainWindow(QMainWindow):
 
     def _append_log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
-        self.log_box.appendPlainText(f"[{ts}] {msg}")
+        self._general_logs.append(f"[{ts}] {msg}")
+        if self._selected_task_id() is None:
+            self._refresh_selected_log()
 
     def _toggle_crop_inputs(self, keep_orig: bool) -> None:
         enabled = not keep_orig
@@ -625,8 +676,13 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(self, "选择 360° 产品图片序列目录")
         if not folder:
             return
-        self.input_dir_edit.setText(folder)
-        self._load_sequence_preview(folder)
+        try:
+            canonical = str(Path(folder).resolve())
+            self._load_sequence_preview(canonical)
+            self.input_dir_edit.setText(canonical)
+            self.tabs.setCurrentIndex(0)
+        except Exception as exc:
+            QMessageBox.warning(self, "提示", f"加载图片目录失败：{exc}")
 
     def _choose_local_ckpt(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -676,7 +732,8 @@ class MainWindow(QMainWindow):
         )
 
     def _load_sequence_preview(self, folder: str) -> None:
-        self._image_paths = scan_image_sequence(folder)
+        self._loaded_files = capture_sequence(folder)
+        self._image_paths = [entry.path for entry in self._loaded_files]
         self._keyframe_prompts.clear()
         count = len(self._image_paths)
 
@@ -770,31 +827,22 @@ class MainWindow(QMainWindow):
         ]
         return str(next((path for path in candidates if path.is_file()), ""))
 
-    def _start_processing(self) -> None:
-        if self._worker and self._worker.isRunning():
-            return
+    def _submit_task(self) -> None:
         input_dir = self.input_dir_edit.text().strip()
-        if not input_dir or not Path(input_dir).is_dir():
+        if not input_dir or not Path(input_dir).is_dir() or not self._loaded_files:
             QMessageBox.warning(self, "提示", "请先选择有效的图片序列目录。")
             return
-        if not self._image_paths:
-            self._load_sequence_preview(input_dir)
-            if not self._image_paths:
-                QMessageBox.warning(self, "提示", "该目录下没有找到图片文件。")
-                return
 
         local_ckpt = self.local_ckpt_edit.text().strip().strip('"') or self._bundled_checkpoint()
         if local_ckpt and not Path(local_ckpt).is_file():
             QMessageBox.warning(self, "提示", f"指定的本地权重文件不存在：\n{local_ckpt}")
             return
-        prompts_copy = {idx: kp.clone() for idx, kp in self._keyframe_prompts.items()}
-
         cfg = ProcessConfig(
             input_dir=input_dir,
             model_id=self.model_combo.currentData(),
             local_checkpoint=local_ckpt,
             local_model_cfg=self._infer_local_cfg(local_ckpt) if local_ckpt else "",
-            keyframe_prompts=prompts_copy,
+            keyframe_prompts={idx: kp.clone() for idx, kp in self._keyframe_prompts.items()},
             enable_bidirectional=self.bidir_cb.isChecked(),
             infer_max_size=self.infer_size_spin.value(),
             offload_video_to_cpu=self.offload_cb.isChecked(),
@@ -805,70 +853,161 @@ class MainWindow(QMainWindow):
             target_height=self.target_h_spin.value(),
             margin_ratio=self.margin_spin.value() / 100.0,
         )
+        try:
+            self._manager.submit(cfg, expected=self._loaded_files)
+        except Exception as exc:
+            QMessageBox.warning(self, "提示", str(exc))
 
-        self.start_btn.setText(
-            "Cancel" if self._applied_language == "en" else "中止"
-        )
-        self.start_btn.setObjectName("dangerBtn")
-        self.start_btn.style().unpolish(self.start_btn)
-        self.start_btn.style().polish(self.start_btn)
-        self.browse_btn.setEnabled(False)
-        self.busy_indicator.set_running(True)
-        self.status_label.setText("初始化任务...")
+    def _selected_task_id(self):
+        if not hasattr(self, "task_tree"):
+            return None
+        item = self.task_tree.currentItem()
+        return item.data(0, Qt.ItemDataRole.UserRole) if item else None
 
-        self._worker = BatchProcessWorker(cfg, self._tracker, parent=self)
-        self._worker.log_signal.connect(self._append_log)
-        self._worker.progress_signal.connect(self._on_progress)
-        self._worker.finished_signal.connect(self._on_finished)
-        self._worker.error_signal.connect(self._on_error)
-        self._worker.stopped_signal.connect(self._on_worker_stopped)
-        self._worker.finished.connect(self._on_worker_stopped)
-        self._worker.start()
+    def _selected_task(self):
+        return self._manager.tasks.get(self._selected_task_id())
 
-    def _cancel_processing(self) -> None:
-        if self._worker and self._worker.isRunning():
-            self._worker.cancel()
-            self.start_btn.setEnabled(False)
+    def _add_task_row(self, task_id):
+        task = self._manager.tasks[task_id]
+        item = QTreeWidgetItem()
+        item.setData(0, Qt.ItemDataRole.UserRole, task_id)
+        self._task_rows[task_id] = item
+        self.task_tree.addTopLevelItem(item)
+        self._update_task_row(task_id)
+        self.task_tree.setCurrentItem(item)
+        self._refresh_queue_summary()
 
-    def _on_progress(self, pct: int, stage_text: str) -> None:
-        self.status_label.setText(stage_text)
+    def _task_status_text(self, status):
+        zh = {"queued": "排队", "running": "处理中", "cancelling": "停止中",
+              "completed": "完成", "cancelled": "已取消", "failed": "失败"}
+        en = {"queued": "Queued", "running": "Running", "cancelling": "Cancelling",
+              "completed": "Done", "cancelled": "Cancelled", "failed": "Failed"}
+        return (en if self._applied_language == "en" else zh).get(status, status)
 
-    def _on_process_button_clicked(self) -> None:
-        if self._worker and self._worker.isRunning():
-            self._cancel_processing()
+    def _update_task_row(self, task_id):
+        task = self._manager.tasks.get(task_id)
+        item = self._task_rows.get(task_id)
+        if task is None or item is None:
+            return
+        item.setText(0, f"#{task.id} {task.name}")
+        item.setText(1, self._task_status_text(task.status))
+        item.setText(2, f"{task.progress}%")
+        item.setToolTip(0, task.directory)
+        item.setToolTip(1, task.stage)
+        if self._viewed_task_id == task_id and not task.results_valid:
+            self.compare_widget.load_results("", [])
+            self.preview_360_widget.load_sequence([])
+            self._viewed_task_id = None
+        if self._selected_task_id() == task_id:
+            self._refresh_selected_task()
+
+    def _remove_task_row(self, task_id):
+        if self._viewed_task_id == task_id:
+            self.compare_widget.load_results("", [])
+            self.preview_360_widget.load_sequence([])
+            self._viewed_task_id = None
+        item = self._task_rows.pop(task_id, None)
+        if item is not None:
+            self.task_tree.takeTopLevelItem(self.task_tree.indexOfTopLevelItem(item))
+        self._refresh_selected_task()
+
+    def _on_task_selected(self, *_):
+        self._shown_logs = None
+        self._refresh_selected_task()
+
+    def _refresh_selected_log(self):
+        task = self._selected_task()
+        lines = list(task.logs if task else self._general_logs)
+        key = (task.id if task else None, tuple(lines))
+        if self._shown_logs == key:
+            return
+        self._shown_logs = key
+        self.log_box.setPlainText("\n".join(lines))
+        sb = self.log_box.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _refresh_selected_task(self):
+        task = self._selected_task()
+        english = self._applied_language == "en"
+        if not task:
+            stage = "No task selected" if english else "未选择任务"
         else:
-            self._start_processing()
+            stage = task.stage
+            if task.status == "completed" and not task.results_valid:
+                stage = "Results superseded by a newer task" if english else "该目录已提交新任务，旧结果不再有效"
+            elif task.error:
+                stage = task.error
+        self.task_stage_label.setText(stage)
+        self.task_stage_label.setToolTip(stage)
+        self.task_view_btn.setEnabled(bool(task and task.status == "completed" and task.results_valid))
+        self.task_cancel_btn.setEnabled(bool(task and task.status in {"queued", "running"}))
+        self.task_remove_btn.setEnabled(bool(task and task.status in TERMINAL))
+        self._refresh_selected_log()
 
-    def _on_finished(self, backup_dir: str, processed_paths: List[str]) -> None:
-        self._reset_buttons()
-        self.status_label.setText("处理完成")
+    def _refresh_queue_summary(self):
+        running = self._manager.running_count
+        pending = sum(t.status == "queued" for t in self._manager.tasks.values())
+        english = self._applied_language == "en"
+        summary = f"{running} running · {pending} queued" if english else f"运行 {running} 个 · 排队 {pending} 个"
+        self.status_label.setText(summary + "\n" + self._manager.device_summary())
+        self.busy_indicator.set_running(self._manager.has_active_tasks)
+        self.task_cancel_all_btn.setEnabled(self._manager.has_active_tasks and not self._closing_tasks)
+        if self._closing_tasks and not self._manager.has_active_tasks:
+            QTimer.singleShot(0, self.close)
 
-        self.compare_widget.load_results(backup_dir, processed_paths)
-        self.preview_360_widget.load_sequence(processed_paths)
-        self.tabs.setCurrentIndex(2)
+    def _translate_task_controls(self):
+        english = self._applied_language == "en"
+        self.task_group.setTitle("Task Queue" if english else "任务队列")
+        self.task_tree.setHeaderLabels(["Product Folder", "Status", "Progress"] if english else ["产品目录", "状态", "进度"])
+        self.start_btn.setText("Submit Task" if english else "提交处理任务")
+        self.task_view_btn.setText("View Results" if english else "查看结果")
+        self.task_cancel_btn.setText("Cancel Task" if english else "取消任务")
+        self.task_remove_btn.setText("Clear Record" if english else "清除记录")
+        self.task_cancel_all_btn.setText("Cancel All" if english else "取消全部")
+        for task_id in list(self._task_rows):
+            self._update_task_row(task_id)
+        self._refresh_selected_task()
+        self._refresh_queue_summary()
 
-        QMessageBox.information(
-            self,
-            "处理完成",
-            f"已成功处理 {len(processed_paths)} 张图片并覆盖原路径。\n原图备份位于：\n{backup_dir}",
-        )
+    def _cancel_selected_task(self):
+        task_id = self._selected_task_id()
+        if task_id is not None:
+            self._manager.cancel(task_id)
 
-    def _on_error(self, err_msg: str) -> None:
-        self._reset_buttons()
-        self.status_label.setText("Cancelled or failed" if self._applied_language == "en" else "执行中断或失败")
-        self._append_log(f"错误: {err_msg}")
-        QMessageBox.critical(self, "错误", err_msg)
+    def _cancel_all_tasks(self):
+        if not self._manager.has_active_tasks:
+            return
+        if QMessageBox.question(self, "取消全部任务", "停止全部运行和排队中的任务？运行中的任务可能已写入部分图片，原图已备份。") == QMessageBox.StandardButton.Yes:
+            self._manager.cancel_all()
 
-    def _on_worker_stopped(self) -> None:
-        self._reset_buttons()
+    def _remove_selected_task(self):
+        task_id = self._selected_task_id()
+        if task_id is not None:
+            self._manager.remove(task_id)
 
-    def _reset_buttons(self) -> None:
-        self.start_btn.setEnabled(True)
-        self.start_btn.setText(
-            "Start Batch Processing" if self._applied_language == "en" else "开始批量处理"
-        )
-        self.start_btn.setObjectName("primaryBtn")
-        self.start_btn.style().unpolish(self.start_btn)
-        self.start_btn.style().polish(self.start_btn)
-        self.browse_btn.setEnabled(True)
-        self.busy_indicator.set_running(False)
+    def _view_task_results(self):
+        task = self._selected_task()
+        if not task or task.status != "completed" or not task.results_valid:
+            return
+        try:
+            self.compare_widget.load_results(task.backup_dir, task.processed_paths)
+            self.preview_360_widget.load_sequence(task.processed_paths)
+            self._viewed_task_id = task.id
+            self.tabs.setCurrentIndex(2)
+        except Exception as exc:
+            QMessageBox.warning(self, "提示", f"无法打开任务结果：{exc}")
+
+    def closeEvent(self, event):
+        if not self._manager.has_active_tasks:
+            event.accept()
+            return
+        event.ignore()
+        if self._closing_tasks:
+            return
+        answer = QMessageBox.question(self, "仍有任务运行", "取消所有任务并在安全停止后关闭？原图备份将保留。")
+        if answer == QMessageBox.StandardButton.Yes:
+            self._closing_tasks = True
+            self.start_btn.setEnabled(False)
+            self.browse_btn.setEnabled(False)
+            self._manager.cancel_all(closing=True)
+            self._refresh_queue_summary()

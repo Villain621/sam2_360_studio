@@ -1,4 +1,5 @@
 import tempfile
+from threading import Lock
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -12,15 +13,18 @@ from config import KeyframePrompt, ProcessConfig
 from core.file_manager import load_image_rgb
 
 
+_MODEL_LOAD_LOCK = Lock()
+
+
 class SAM2SequenceTracker:
     """
     基于 SAM 2 Video Predictor 的 360° 序列物体追踪器。
     支持多关键帧 Bounding Box + 正/负点混合提示，以及正反向双向传播融合。
     """
 
-    def __init__(self, log_callback: Optional[Callable[[str], None]] = None):
+    def __init__(self, log_callback: Optional[Callable[[str], None]] = None, device: Optional[torch.device] = None):
         self.log = log_callback or (lambda msg: None)
-        self.device = self._select_device()
+        self.device = device if device is not None else self._select_device()
         self.predictor = None
         self._loaded_signature: Optional[str] = None
 
@@ -40,6 +44,23 @@ class SAM2SequenceTracker:
         return nullcontext()
 
     def load_model(self, config: ProcessConfig) -> None:
+        # Hydra model/config construction touches shared process state.
+        # Inference remains independent and concurrent after initialisation.
+        with _MODEL_LOAD_LOCK:
+            self._load_model_locked(config)
+
+    def unload_model(self) -> None:
+        self.predictor = None
+        self._loaded_signature = None
+        if self.device.type == "cuda":
+            # Release unused allocator cache, never allocated tensors from other jobs.
+            try:
+                with torch.cuda.device(self.device):
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def _load_model_locked(self, config: ProcessConfig) -> None:
         signature = f"{config.local_checkpoint}|{config.local_model_cfg}|{config.model_id}"
         if self.predictor is not None and self._loaded_signature == signature:
             return
@@ -75,6 +96,7 @@ class SAM2SequenceTracker:
         upscale_factor: float = 2.0,
         roi_bounds: Optional[List[Tuple[int, int, int, int]]] = None,
         progress_cb: Optional[Callable[[int, int], None]] = None,
+        is_cancelled_cb: Optional[Callable[[], bool]] = None,
     ) -> Tuple[List[Tuple[int, int]], List[float], List[Tuple[int, int, int, int]]]:
         """
         将原图序列转为 SAM 2 所需的临时 JPEG 帧流 (00000.jpg...)，
@@ -86,6 +108,8 @@ class SAM2SequenceTracker:
         total = len(image_paths)
 
         for idx, path in enumerate(image_paths):
+            if is_cancelled_cb and is_cancelled_cb():
+                break
             rgb = load_image_rgb(path)
             h, w = rgb.shape[:2]
             orig_shapes.append((h, w))
@@ -212,6 +236,8 @@ class SAM2SequenceTracker:
         执行全序列多关键帧 SAM 2 双向追踪，返回 {frame_idx: binary_mask_bool (orig_h, orig_w)}。
         """
         self.load_model(config)
+        if is_cancelled_cb and is_cancelled_cb():
+            return {}
         total = len(image_paths)
         if total == 0:
             return {}
@@ -238,6 +264,7 @@ class SAM2SequenceTracker:
                 max_size=config.infer_max_size,
                 upscale_factor=config.roi_upscale_factor,
                 roi_bounds=roi_bounds,
+                is_cancelled_cb=is_cancelled_cb,
                 progress_cb=(
                     lambda cur, tot: stage_progress_cb("构建推理帧流", cur, tot)
                     if stage_progress_cb else None

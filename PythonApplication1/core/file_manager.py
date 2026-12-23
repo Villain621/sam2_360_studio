@@ -30,9 +30,9 @@ def create_timestamp_backup(input_dir: str, image_paths: List[Path]) -> Path:
    在原目录下创建 backup_original_YYYYMMDD_HHMMSS 文件夹，
    使用 shutil.copy2 无损备份所有原图及元数据。
    """
-   timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+   timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
    backup_dir = Path(input_dir) / f"backup_original_{timestamp}"
-   backup_dir.mkdir(parents=True, exist_ok=True)
+   backup_dir.mkdir(parents=True, exist_ok=False)
    for src in image_paths:
        dst = backup_dir / src.name
        shutil.copy2(src, dst)

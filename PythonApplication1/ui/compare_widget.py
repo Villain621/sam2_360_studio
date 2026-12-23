@@ -141,6 +141,8 @@ class CompareSliderWidget(QWidget):
        if self._processed_paths:
            self.frame_combo.setCurrentIndex(0)
            self._load_selected_pair(0)
+       else:
+           self.canvas.set_images(None, None)
    def _load_selected_pair(self, idx: int) -> None:
        if self._backup_dir is None or idx < 0 or idx >= len(self._processed_paths):
            return
