@@ -17,8 +17,14 @@ class FakeTaskManager(QObject):
     task_added=Signal(int); task_changed=Signal(int); task_removed=Signal(int); queue_changed=Signal()
     def __init__(self,parent=None, **kwargs):
         super().__init__(parent)
-        self.tasks={}; self.has_active_tasks=False; self.running_count=0
+        self.tasks={}; self.has_active_tasks=False; self.running_count=0; self._next_id=10
     def device_summary(self): return "GPU: serial"
+    def submit(self, cfg, expected=None):
+        from core.task_scheduler import TaskRecord
+        tid = self._next_id; self._next_id += 1
+        self.tasks[tid] = TaskRecord(tid, cfg, expected or (), 0)
+        self.task_added.emit(tid)
+        return tid
 mod=types.ModuleType("core.task_manager"); mod.BatchTaskManager=FakeTaskManager
 sys.modules["core.task_manager"]=mod
 from ui.main_window import MainWindow
@@ -134,5 +140,33 @@ with tempfile.TemporaryDirectory() as tmp:
         assert w.settings_btn.isVisible()
         p=w.settings_btn.mapTo(w,w.settings_btn.rect().bottomRight())
         assert p.x()>w.width()-60 and p.y()>w.height()-60
+
+    # Submitting clears the loaded directory and annotation workspace; completing auto-switches to 360 preview.
+    w.tabs.setCurrentIndex(0); app.processEvents()
+    w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
+    w._submit_task(); app.processEvents()
+    assert w.input_dir_edit.text() == ""
+    assert not w._loaded_files and not w._image_paths and w.frame_dial.count() == 0
+    tid = w._selected_task_id()
+    task = w._manager.tasks[tid]
+    backup_dir = folder / "backup_test"; backup_dir.mkdir()
+    for i in range(2): Image.new("RGB",(100,80),(100,110,120)).save(backup_dir/f"{i}.png")
+    task.status = "completed"; task.progress = 100
+    task.backup_dir = str(backup_dir); task.processed_paths = [str(folder/f"{i}.png") for i in range(2)]
+    w._manager.task_changed.emit(tid); app.processEvents()
+    assert w.tabs.currentIndex() == 2
+    # Repeated updates for the same completed task must not yank the user back from another tab.
+    w.tabs.setCurrentIndex(0); app.processEvents()
+    w._manager.task_changed.emit(tid); app.processEvents()
+    assert w.tabs.currentIndex() == 0
+    # When the user has another folder loaded for annotation, background completion stays on Tab 0.
+    w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
+    tid2 = w._manager.submit(ProcessConfig(str(folder)), expected=w._loaded_files)
+    t2 = w._manager.tasks[tid2]
+    t2.status = "completed"; t2.progress = 100
+    t2.backup_dir = str(backup_dir); t2.processed_paths = [str(folder/f"{i}.png") for i in range(2)]
+    w._manager.task_changed.emit(tid2); app.processEvents()
+    assert w.tabs.currentIndex() == 0
+
     w.close()
-    print("All Qt layout, actions, localization, themes, motion, and footer tests passed.")
+    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, and footer tests passed.")

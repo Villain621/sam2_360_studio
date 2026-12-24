@@ -116,6 +116,7 @@ class MainWindow(QMainWindow):
         self._task_rows = {}
         self._auto_remove_cancelled = set()
         self._keep_preview_on_remove = set()
+        self._auto_previewed_tasks = set()
         self._saved_left_width = 400
         self._sidebar_collapsed = False
         self._general_logs = deque(maxlen=1000)
@@ -1149,6 +1150,23 @@ class MainWindow(QMainWindow):
         ]
         return str(next((path for path in candidates if path.is_file()), ""))
 
+    def _clear_loaded_sequence(self) -> None:
+        self._loaded_files = ()
+        self._image_paths = []
+        self._keyframe_prompts.clear()
+        self.input_dir_edit.clear()
+        self.frame_dial.reset([])
+        self.prompt_loader.reset((), self._PROMPT_PREVIEW_DIM)
+        self.prompt_canvas.reset_zoom()
+        self.prompt_canvas.clear_frame()
+        self.prompt_canvas.set_prompt(KeyframePrompt(), emit_signal=False)
+        self.seq_info_label.setText(
+            "No sequence loaded (originals are backed up before processing)"
+            if self._applied_language == "en"
+            else "未加载序列（处理前自动备份原图）"
+        )
+        self._refresh_summary_label()
+
     def _submit_task(self) -> None:
         input_dir = self.input_dir_edit.text().strip()
         if not input_dir or not Path(input_dir).is_dir() or not self._loaded_files:
@@ -1180,6 +1198,8 @@ class MainWindow(QMainWindow):
             self._manager.submit(cfg, expected=self._loaded_files)
         except Exception as exc:
             QMessageBox.warning(self, "提示", str(exc))
+            return
+        self._clear_loaded_sequence()
 
     def _selected_task_id(self):
         if not hasattr(self, "task_tree"):
@@ -1232,14 +1252,20 @@ class MainWindow(QMainWindow):
             self.preview_360_widget.load_sequence([])
             self._viewed_task_id = None
         if task.status == "completed" and task.results_valid and task.processed_paths and task.backup_dir:
+            first_complete = task_id not in self._auto_previewed_tasks
+            if first_complete:
+                self._auto_previewed_tasks.add(task_id)
             if self._viewed_task_id is None or self._selected_task_id() == task_id:
-                self._load_task_preview(task)
+                loaded = self._load_task_preview(task)
+                if first_complete and loaded and self.tabs.currentIndex() == 0 and not self._loaded_files:
+                    self.tabs.setCurrentIndex(2)
         if self._selected_task_id() == task_id:
             self._refresh_selected_task()
 
     def _remove_task_row(self, task_id):
         keep = task_id in self._keep_preview_on_remove
         self._keep_preview_on_remove.discard(task_id)
+        self._auto_previewed_tasks.discard(task_id)
         if self._viewed_task_id == task_id and not keep:
             self.compare_widget.load_results("", [])
             self.preview_360_widget.load_sequence([])
@@ -1427,8 +1453,15 @@ class MainWindow(QMainWindow):
 
     def _show_restore_dialog(self):
         active_dirs = [t.directory for t in self._manager.tasks.values() if t.status in ACTIVE]
+        initial_dir = self.input_dir_edit.text().strip()
+        if not initial_dir:
+            selected = self._selected_task()
+            viewed = self._manager.tasks.get(self._viewed_task_id) if self._viewed_task_id is not None else None
+            fallback = selected or viewed
+            if fallback is not None:
+                initial_dir = fallback.directory
         dialog = RestoreDialog(
-            self.input_dir_edit.text().strip(),
+            initial_dir,
             self,
             self._applied_language == "en",
             active_dirs=active_dirs,
@@ -1471,7 +1504,8 @@ class MainWindow(QMainWindow):
             return
         if error:
             return
-        if Path(self.input_dir_edit.text()) == Path(task.directory):
+        current = self.input_dir_edit.text().strip()
+        if current and Path(current) == Path(task.directory):
             try:
                 if self._loaded_files == task.files and capture_sequence(task.directory) == task.files:
                     cur_idx = self.frame_dial.currentIndex()
