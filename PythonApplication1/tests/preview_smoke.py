@@ -111,4 +111,93 @@ with tempfile.TemporaryDirectory() as tmp:
     gate.set()
     until(lambda: not QThreadPool.globalInstance().activeThreadCount())
     QTest.qWait(20)
-    print("PASS: delayed reads, 72 frames, scrub, cache, play, task switch, errors, clear and close")
+
+    # Verify EXIF-transposed original dimensions are preserved alongside downscaled previews.
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate 90 CW -> 300x200 stored becomes 200x300 displayed.
+    exif_path = root / "exif_rot.jpg"
+    Image.new("RGB", (300, 200), (10, 20, 30)).save(exif_path, format="JPEG", exif=exif)
+    qimg = original(exif_path, 150)
+    assert (qimg.text("orig_w"), qimg.text("orig_h")) == ("200", "300")
+    assert qimg.width() == 100 and qimg.height() == 150
+
+    # Verify annotation tab scrubs off the main thread, skips intermediate frames,
+    # and keeps full-resolution coordinates while displaying downscaled previews.
+    import types
+    from PySide6.QtCore import QObject, QSettings, Signal
+
+    class _FakeTaskManager(QObject):
+        restore_finished = Signal(int, str)
+        task_added = Signal(int)
+        task_changed = Signal(int)
+        task_removed = Signal(int)
+        queue_changed = Signal()
+
+        def __init__(self, parent=None, **kwargs):
+            super().__init__(parent)
+            self.tasks = {}
+            self.has_active_tasks = False
+            self.running_count = 0
+
+        def can_restore(self, task_id):
+            return False
+
+        def device_summary(self):
+            return "GPU: serial"
+
+    fake_mod = types.ModuleType("core.task_manager")
+    fake_mod.BatchTaskManager = _FakeTaskManager
+    sys.modules["core.task_manager"] = fake_mod
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    for fmt in (QSettings.Format.IniFormat, QSettings.Format.NativeFormat):
+        for scope in (QSettings.Scope.UserScope, QSettings.Scope.SystemScope):
+            QSettings.setPath(fmt, scope, str(root))
+
+    from ui.main_window import MainWindow
+
+    hi_dir = root / "highres"
+    hi_dir.mkdir()
+    for i in range(40):
+        Image.new("RGB", (2400, 1800), (i * 5, 40, 80)).save(hi_dir / f"{i}.jpg", format="JPEG")
+
+    calls.clear()
+    gate.clear()
+    # Block only frame 0.jpg while scrubbing to frame 30.jpg.
+    def slow_decode_hi(path, limit):
+        assert get_ident() != main_thread
+        name = Path(path).name
+        calls.append(name)
+        if name == "0.jpg":
+            gate.wait(3)
+        return original(path, limit)
+
+    preview_loader.decode_preview = slow_decode_hi
+    win = MainWindow()
+    win.show()
+    win._load_sequence_preview(str(hi_dir))
+    until(lambda: calls == ["0.jpg"])
+    assert win.prompt_canvas._loading
+    for i in range(1, 31):
+        win.frame_dial.setCurrentIndex(i)
+    gate.set()
+    until(lambda: not win.prompt_loader.busy)
+    assert win.frame_dial.currentIndex() == 30
+    assert calls[1] == "30.jpg"
+    assert len(calls) == 8  # 0.jpg + 30.jpg + 6 prefetched neighbors (skipped 23+ intermediate frames)
+    assert not win.prompt_canvas._loading
+    assert (win.prompt_canvas._orig_w, win.prompt_canvas._orig_h) == (2400, 1800)
+    assert win.prompt_canvas._pixmap.width() <= 1600
+    assert win.prompt_canvas._pixmap.height() <= 1600
+    rect = win.prompt_canvas._compute_draw_rect()
+    cx, cy = win.prompt_canvas._widget_to_image(rect.center(), rect)
+    assert abs(cx - 1200.0) < 10.0 and abs(cy - 900.0) < 10.0
+    # Verify cached viewport rendering and zoomed-in clipped rendering both paint cleanly.
+    assert not win.prompt_canvas.grab().isNull()
+    assert win.prompt_canvas._scaled_pixmap is not None
+    win.prompt_canvas.set_zoom(4.0)
+    assert not win.prompt_canvas.grab().isNull()
+    win.close()
+    win.deleteLater()
+    until(lambda: not QThreadPool.globalInstance().activeThreadCount())
+    QTest.qWait(20)
+    print("PASS: delayed reads, 72 frames, scrub, cache, play, task switch, errors, clear, close, and async annotation")

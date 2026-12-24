@@ -40,6 +40,7 @@ from ui.compare_widget import CompareSliderWidget
 from ui.effects import FlowBackdrop, MotionButton
 from ui.frame_dial import FrameDial
 from ui.preview_360_widget import Preview360Widget
+from ui.preview_loader import PreviewLoader
 from ui.prompt_canvas import PromptCanvasWidget
 from ui.restore_dialog import RestoreDialog
 from ui.settings_dialog import SettingsDialog
@@ -842,6 +843,12 @@ class MainWindow(QMainWindow):
         self.prompt_canvas = PromptCanvasWidget()
         self.prompt_canvas.prompts_changed.connect(self._on_prompts_changed)
         self.prompt_canvas.zoom_changed.connect(self._on_zoom_changed)
+        self._PROMPT_PREVIEW_DIM = 1600
+        self.prompt_loader = PreviewLoader(
+            self, capacity=16, offsets=(0, 1, -1, 2, -2, 3, -3)
+        )
+        self.prompt_loader.ready.connect(self._on_prompt_frame_ready)
+        self.prompt_canvas.visibility_changed.connect(self.prompt_loader.set_active)
         pt_layout.addWidget(self.prompt_canvas, 1)
 
         self.prompt_hint_label = QLabel(
@@ -1047,12 +1054,18 @@ class MainWindow(QMainWindow):
         if count > 0:
             self.seq_info_label.setText(f"已加载 {count} 张图片（按自然顺序排列）")
             self.prompt_canvas.reset_zoom()
-            self.prompt_canvas.load_frame(self._image_paths[0], KeyframePrompt())
+            self.prompt_canvas.clear_frame()
+            self.prompt_canvas.set_prompt(KeyframePrompt(), emit_signal=False)
+            self.prompt_loader.reset(
+                [(path,) for path in self._image_paths], self._PROMPT_PREVIEW_DIM
+            )
             self._append_log(f"已加载目录: {folder} ({count} 张图片)")
         else:
             self.seq_info_label.setText("目录中未找到支持的图片文件")
             self.prompt_canvas.reset_zoom()
+            self.prompt_canvas.clear_frame()
             self.prompt_canvas.clear_prompts()
+            self.prompt_loader.reset((), self._PROMPT_PREVIEW_DIM)
             self._append_log("警告: 选定目录下没有可处理的图片文件。")
 
         self._refresh_summary_label()
@@ -1065,7 +1078,20 @@ class MainWindow(QMainWindow):
     def _on_keyframe_changed(self, idx: int) -> None:
         if 0 <= idx < len(self._image_paths):
             existing = self._keyframe_prompts.get(idx, KeyframePrompt())
-            self.prompt_canvas.load_frame(self._image_paths[idx], existing)
+            self.prompt_canvas.set_prompt(existing, emit_signal=False)
+            self.prompt_loader.request(idx)
+
+    def _on_prompt_frame_ready(self, idx: int, pixels, error: str) -> None:
+        if idx != self.frame_dial.currentIndex():
+            return
+        if pixels:
+            orig_size = self.prompt_loader.orig_size(idx, 0)
+            self.prompt_canvas.set_frame_pixmap(pixels[0], orig_size=orig_size)
+        elif error:
+            msg = "Frame unavailable" if self._applied_language == "en" else "此帧读取失败"
+            self.prompt_canvas.set_frame_error(msg, detail=error)
+        else:
+            self.prompt_canvas.set_loading(True)
 
     def _on_clear_box(self) -> None:
         self.prompt_canvas.clear_box()
@@ -1448,7 +1474,12 @@ class MainWindow(QMainWindow):
         if Path(self.input_dir_edit.text()) == Path(task.directory):
             try:
                 if self._loaded_files == task.files and capture_sequence(task.directory) == task.files:
-                    self._on_keyframe_changed(self.frame_dial.currentIndex())
+                    cur_idx = self.frame_dial.currentIndex()
+                    self.prompt_loader.reset(
+                        [(path,) for path in self._image_paths],
+                        self._PROMPT_PREVIEW_DIM,
+                        start_index=cur_idx,
+                    )
                 else:
                     self._load_sequence_preview(task.directory)
                 if self._viewed_task_id is None:

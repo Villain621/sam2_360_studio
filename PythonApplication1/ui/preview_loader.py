@@ -6,8 +6,23 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
 
 
+def _extract_orig_size(image: QImage):
+    w_text = image.text("orig_w")
+    h_text = image.text("orig_h")
+    if w_text and h_text:
+        return int(w_text), int(h_text)
+    return image.width(), image.height()
+
+
 def decode_preview(path, limit):
     with Image.open(path) as source:
+        orig_w, orig_h = source.size
+        try:
+            orientation = source.getexif().get(274)
+        except Exception:
+            orientation = None
+        if orientation in (5, 6, 7, 8):
+            orig_w, orig_h = orig_h, orig_w
         # Reduce JPEG decoding work before allocating full-resolution pixels.
         if source.format == "JPEG":
             source.draft("RGB", (limit, limit))
@@ -21,8 +36,11 @@ def decode_preview(path, limit):
         sampling = Image.Resampling.BILINEAR if limit <= 900 else Image.Resampling.LANCZOS
         image.thumbnail((limit, limit), sampling)
         data = image.tobytes()
-        return QImage(data, image.width, image.height, image.width * 3,
+        qimg = QImage(data, image.width, image.height, image.width * 3,
                       QImage.Format.Format_RGB888).copy()
+        qimg.setText("orig_w", str(orig_w))
+        qimg.setText("orig_h", str(orig_h))
+        return qimg
 
 
 class _Result(QObject):
@@ -56,19 +74,27 @@ class PreviewLoader(QObject):
         self.capacity = capacity
         self.offsets = offsets
         self.cache = OrderedDict()
+        self.orig_sizes = {}
         self.generation = 0
         self.busy = False
         self.active = False
         self.groups = ()
         self.current = 0
 
-    def reset(self, groups, limit):
+    def orig_size(self, index, slot=0):
+        sizes = self.orig_sizes.get(index)
+        if sizes and 0 <= slot < len(sizes):
+            return sizes[slot]
+        return None
+
+    def reset(self, groups, limit, start_index=0):
         self.generation += 1
         self.cache.clear()
+        self.orig_sizes.clear()
         self.groups = groups
         self.limit = limit
-        self.current = 0
-        self.request(0)
+        self.current = start_index if 0 <= start_index < len(groups) else 0
+        self.request(self.current)
 
     def set_active(self, active):
         self.active = active
@@ -108,11 +134,14 @@ class PreviewLoader(QObject):
             # Discard obsolete results from rapid scrubbing before pixmap conversion.
             wanted = {(self.current + n) % len(self.groups) for n in self.offsets}
             if index in wanted:
+                sizes = tuple(_extract_orig_size(image) for image in images)
                 pixels = tuple(QPixmap.fromImage(image) for image in images)
                 self.cache[index] = (pixels, error)
+                self.orig_sizes[index] = sizes
                 if len(self.cache) > self.capacity:
                     victim = next(i for i in self.cache if i not in wanted)
                     del self.cache[victim]
+                    self.orig_sizes.pop(victim, None)
                 if index == self.current:
                     self.ready.emit(index, pixels, error)
         self._schedule()
