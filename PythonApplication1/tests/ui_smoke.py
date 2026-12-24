@@ -25,6 +25,13 @@ class FakeTaskManager(QObject):
         self.tasks[tid] = TaskRecord(tid, cfg, expected or (), 0)
         self.task_added.emit(tid)
         return tid
+    def remove(self, task_id):
+        if task_id in self.tasks:
+            del self.tasks[task_id]
+            self.task_removed.emit(task_id)
+            self.queue_changed.emit()
+            return True
+        return False
 mod=types.ModuleType("core.task_manager"); mod.BatchTaskManager=FakeTaskManager
 sys.modules["core.task_manager"]=mod
 from ui.main_window import MainWindow
@@ -168,5 +175,39 @@ with tempfile.TemporaryDirectory() as tmp:
     w._manager.task_changed.emit(tid2); app.processEvents()
     assert w.tabs.currentIndex() == 0
 
+    # Clicking an in-progress task while viewing 360 preview switches to Tab 0 with that task's keyframes.
+    w._clear_loaded_sequence()
+    w._on_task_clicked(w._task_rows[tid], 0); app.processEvents()
+    assert w.tabs.currentIndex() == 2 and w._viewed_task_id == tid
+    w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
+    w.frame_dial.setCurrentIndex(1)
+    w.prompt_canvas.set_prompt(KeyframePrompt(points=[(30.0, 25.0)], labels=[1]))
+    w._submit_task(); app.processEvents()
+    tid_run = w._selected_task_id()
+    w._manager.tasks[tid_run].status = "running"
+    w._on_task_clicked(w._task_rows[tid], 0); app.processEvents()
+    assert w.tabs.currentIndex() == 2 and w._viewed_task_id == tid
+    w.task_tree.setCurrentItem(w._task_rows[tid_run])
+    w._on_task_clicked(w._task_rows[tid_run], 0); app.processEvents()
+    assert w.tabs.currentIndex() == 0
+    assert w._viewed_task_id is None and w.preview_360_widget.canvas._count == 0
+    assert w._inspecting_task_id == tid_run and w.prompt_canvas._read_only
+    assert w.frame_dial.currentIndex() == 1 and len(w.prompt_canvas.points) == 1
+
+    # Confirming/removing a completed task clears its 360 preview instead of leaving stale frames behind.
+    w.task_tree.setCurrentItem(w._task_rows[tid])
+    w._on_task_clicked(w._task_rows[tid], 0); app.processEvents()
+    assert w.tabs.currentIndex() == 2 and w._viewed_task_id == tid
+    assert w.preview_360_widget.canvas._count == 2
+    w._run_selected_task_action(); app.processEvents()
+    assert tid not in w._task_rows
+    assert w._viewed_task_id != tid
+    # Remove remaining tasks so queue is empty -> 360 preview is cleared and Tab 0 is active.
+    for rem_id in list(w._task_rows):
+        w._manager.remove(rem_id)
+    app.processEvents()
+    assert w._viewed_task_id is None and w.preview_360_widget.canvas._count == 0
+    assert w.tabs.currentIndex() == 0
+
     w.close()
-    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, and footer tests passed.")
+    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, task-click, and footer tests passed.")

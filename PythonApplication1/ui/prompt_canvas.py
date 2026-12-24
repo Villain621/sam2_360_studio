@@ -43,6 +43,7 @@ class PromptCanvasWidget(QWidget):
         self._orig_w = 0
         self._orig_h = 0
         self._loading = False
+        self._read_only = False
         self._error_message = ""
         self._theme = "dark"
         self._language = "zh-CN"
@@ -79,9 +80,18 @@ class PromptCanvasWidget(QWidget):
         self.visibility_changed.emit(False)
         super().hideEvent(event)
 
+    def set_read_only(self, read_only: bool) -> None:
+        self._read_only = bool(read_only)
+        if self._read_only:
+            self._dragging_box = False
+        self.setCursor(self._default_cursor())
+        self.update()
+
     def _default_cursor(self):
         if self._space_down:
             return Qt.CursorShape.OpenHandCursor
+        if self._read_only:
+            return Qt.CursorShape.ArrowCursor
         return Qt.CursorShape.CrossCursor if self._mode == self.MODE_BOX else Qt.CursorShape.PointingHandCursor
 
     def _base_image_size(self) -> QSize:
@@ -320,7 +330,7 @@ class PromptCanvasWidget(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
 
-        if self._loading:
+        if self._loading or self._read_only:
             return
 
         rect = self._compute_draw_rect()

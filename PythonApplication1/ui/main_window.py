@@ -115,8 +115,9 @@ class MainWindow(QMainWindow):
         self._manager = BatchTaskManager(self)
         self._task_rows = {}
         self._auto_remove_cancelled = set()
-        self._keep_preview_on_remove = set()
         self._auto_previewed_tasks = set()
+        self._inspecting_task_id = None
+        self._adding_task = False
         self._saved_left_width = 400
         self._sidebar_collapsed = False
         self._general_logs = deque(maxlen=1000)
@@ -1044,7 +1045,21 @@ class MainWindow(QMainWindow):
         self.annotated_summary_label.setText(summary)
         self.annotated_summary_label.setToolTip(summary)
 
+    def _set_annotation_editable(self, editable: bool) -> None:
+        self.prompt_canvas.set_read_only(not editable)
+        for button in (
+            self.clear_box_btn,
+            self.undo_pt_btn,
+            self.clear_cur_btn,
+            self.clear_all_btn,
+            self.mode_box_btn,
+            self.mode_point_btn,
+        ):
+            button.setEnabled(editable)
+
     def _load_sequence_preview(self, folder: str) -> None:
+        self._inspecting_task_id = None
+        self._set_annotation_editable(True)
         self._loaded_files = capture_sequence(folder)
         self._image_paths = [entry.path for entry in self._loaded_files]
         self._keyframe_prompts.clear()
@@ -1151,6 +1166,8 @@ class MainWindow(QMainWindow):
         return str(next((path for path in candidates if path.is_file()), ""))
 
     def _clear_loaded_sequence(self) -> None:
+        self._inspecting_task_id = None
+        self._set_annotation_editable(True)
         self._loaded_files = ()
         self._image_paths = []
         self._keyframe_prompts.clear()
@@ -1166,6 +1183,54 @@ class MainWindow(QMainWindow):
             else "未加载序列（处理前自动备份原图）"
         )
         self._refresh_summary_label()
+
+    def _clear_result_preview(self) -> None:
+        self.compare_widget.load_results("", [])
+        self.preview_360_widget.load_sequence([])
+        self._viewed_task_id = None
+
+    def _show_task_annotation_preview(self, task) -> bool:
+        if self._loaded_files and self._inspecting_task_id is None:
+            return False
+        if self._inspecting_task_id == task.id:
+            return True
+        paths = [entry.path for entry in task.files]
+        if not paths:
+            return False
+        self._inspecting_task_id = task.id
+        self._set_annotation_editable(False)
+        self._loaded_files = ()
+        self._image_paths = paths
+        self._keyframe_prompts = {
+            idx: kp.clone()
+            for idx, kp in task.config.keyframe_prompts.items()
+            if 0 <= idx < len(paths) and not kp.is_empty()
+        }
+        start_idx = min(self._keyframe_prompts) if self._keyframe_prompts else 0
+        self.frame_dial.blockSignals(True)
+        self.frame_dial.reset(self._image_paths)
+        self.frame_dial.set_marks(self._keyframe_prompts.keys())
+        if start_idx > 0:
+            self.frame_dial.setCurrentIndex(start_idx)
+        self.frame_dial.blockSignals(False)
+        self.prompt_canvas.reset_zoom()
+        self.prompt_canvas.clear_frame()
+        self.prompt_canvas.set_prompt(
+            self._keyframe_prompts.get(start_idx, KeyframePrompt()), emit_signal=False
+        )
+        self.prompt_loader.reset(
+            [(p,) for p in self._image_paths],
+            self._PROMPT_PREVIEW_DIM,
+            start_index=start_idx,
+        )
+        count = len(paths)
+        self.seq_info_label.setText(
+            f"Viewing task #{task.id} keyframes ({count} images, read-only)"
+            if self._applied_language == "en"
+            else f"正在查看任务 #{task.id} 的关键帧标注（共 {count} 张，只读）"
+        )
+        self._refresh_summary_label()
+        return True
 
     def _submit_task(self) -> None:
         input_dir = self.input_dir_edit.text().strip()
@@ -1218,7 +1283,12 @@ class MainWindow(QMainWindow):
         self.task_tree.addTopLevelItem(item)
         self._refresh_task_names()
         self._update_task_row(task_id)
-        self.task_tree.setCurrentItem(item)
+        self._adding_task = True
+        try:
+            self.task_tree.setCurrentItem(item)
+        finally:
+            self._adding_task = False
+        self._refresh_selected_task()
         self._refresh_queue_summary()
 
     def _refresh_task_names(self):
@@ -1248,13 +1318,13 @@ class MainWindow(QMainWindow):
         item.setToolTip(0, task.directory)
         item.setToolTip(1, task.stage)
         if self._viewed_task_id == task_id and not task.results_valid:
-            self.compare_widget.load_results("", [])
-            self.preview_360_widget.load_sequence([])
-            self._viewed_task_id = None
+            self._clear_result_preview()
         if task.status == "completed" and task.results_valid and task.processed_paths and task.backup_dir:
             first_complete = task_id not in self._auto_previewed_tasks
             if first_complete:
                 self._auto_previewed_tasks.add(task_id)
+            if self._inspecting_task_id == task_id:
+                self._clear_loaded_sequence()
             if self._viewed_task_id is None or self._selected_task_id() == task_id:
                 loaded = self._load_task_preview(task)
                 if first_complete and loaded and self.tabs.currentIndex() == 0 and not self._loaded_files:
@@ -1263,32 +1333,53 @@ class MainWindow(QMainWindow):
             self._refresh_selected_task()
 
     def _remove_task_row(self, task_id):
-        keep = task_id in self._keep_preview_on_remove
-        self._keep_preview_on_remove.discard(task_id)
         self._auto_previewed_tasks.discard(task_id)
-        if self._viewed_task_id == task_id and not keep:
-            self.compare_widget.load_results("", [])
-            self.preview_360_widget.load_sequence([])
-            self._viewed_task_id = None
+        was_viewed = self._viewed_task_id == task_id
+        if was_viewed:
+            self._clear_result_preview()
+        if self._inspecting_task_id == task_id:
+            self._clear_loaded_sequence()
         item = self._task_rows.pop(task_id, None)
         if item is not None:
             self.task_tree.takeTopLevelItem(self.task_tree.indexOfTopLevelItem(item))
             self._refresh_task_names()
+        if self._viewed_task_id is None and self.tabs.currentIndex() in (1, 2):
+            self.tabs.setCurrentIndex(0)
         self._refresh_selected_task()
 
     def _on_task_selected(self, *_):
         self._shown_logs = None
+        if self._adding_task:
+            self._refresh_selected_task()
+            return
         task = self._selected_task()
         if task and task.status == "completed" and task.results_valid and task.processed_paths and task.backup_dir:
+            if self._inspecting_task_id is not None:
+                self._clear_loaded_sequence()
             self._load_task_preview(task)
+        else:
+            if self._viewed_task_id is not None:
+                self._clear_result_preview()
+            if task and task.status in ACTIVE and task.files:
+                self._show_task_annotation_preview(task)
+            elif self._inspecting_task_id is not None:
+                self._clear_loaded_sequence()
         self._refresh_selected_task()
 
     def _on_task_clicked(self, item, _column):
         task_id = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         task = self._manager.tasks.get(task_id)
         if task and task.status == "completed" and task.results_valid and task.processed_paths and task.backup_dir:
+            if self._inspecting_task_id is not None:
+                self._clear_loaded_sequence()
             if self._load_task_preview(task):
                 self.tabs.setCurrentIndex(2)
+        elif task and task.status in ACTIVE:
+            if self._viewed_task_id is not None:
+                self._clear_result_preview()
+            if task.files:
+                self._show_task_annotation_preview(task)
+            self.tabs.setCurrentIndex(0)
 
     def _refresh_selected_log(self):
         task = self._selected_task()
@@ -1383,8 +1474,6 @@ class MainWindow(QMainWindow):
             if self._manager.remove(task.id):
                 self._auto_remove_cancelled.discard(task.id)
         elif task.status in TERMINAL:
-            if task.status == "completed" and task.results_valid:
-                self._keep_preview_on_remove.add(task.id)
             self._manager.remove(task.id)
         self._refresh_task_action_button()
 
