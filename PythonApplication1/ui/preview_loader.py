@@ -26,12 +26,12 @@ def decode_preview(path, limit):
         # Reduce JPEG decoding work before allocating full-resolution pixels.
         if source.format == "JPEG":
             source.draft("RGB", (limit, limit))
-        image = ImageOps.exif_transpose(source)
+        image = ImageOps.exif_transpose(source) if orientation not in (None, 1) else source
         if "A" in image.getbands() or "transparency" in image.info:
             rgba = image.convert("RGBA")
             image = Image.new("RGB", rgba.size, "white")
             image.paste(rgba, mask=rgba.getchannel("A"))
-        else:
+        elif image.mode != "RGB":
             image = image.convert("RGB")
         sampling = Image.Resampling.BILINEAR if limit <= 900 else Image.Resampling.LANCZOS
         image.thumbnail((limit, limit), sampling)
@@ -64,22 +64,30 @@ class _Decode(QRunnable):
 
 
 class PreviewLoader(QObject):
-    """One running decode per page. New requests replace pending work."""
+    """On-demand preview decoder with bounded LRU cache and optional radial prewarm."""
     ready = Signal(int, object, str)
+    cached = Signal(int)
 
-    def __init__(self, parent, capacity, offsets):
+    def __init__(self, parent, capacity, offsets, *, prewarm=False, max_workers=1):
         super().__init__(parent)
         if capacity < len(set(offsets)) or not offsets or offsets[0] != 0:
             raise ValueError("Cache must fit the requested window, starting at the current frame")
         self.capacity = capacity
         self.offsets = offsets
+        self.prewarm = bool(prewarm)
+        self.max_workers = max(1, int(max_workers))
         self.cache = OrderedDict()
         self.orig_sizes = {}
         self.generation = 0
-        self.busy = False
+        self._active_jobs = 0
+        self._in_flight = set()
         self.active = False
         self.groups = ()
         self.current = 0
+
+    @property
+    def busy(self):
+        return self._active_jobs > 0
 
     def orig_size(self, index, slot=0):
         sizes = self.orig_sizes.get(index)
@@ -91,6 +99,7 @@ class PreviewLoader(QObject):
         self.generation += 1
         self.cache.clear()
         self.orig_sizes.clear()
+        self._in_flight.clear()
         self.groups = groups
         self.limit = limit
         self.current = start_index if 0 <= start_index < len(groups) else 0
@@ -114,26 +123,53 @@ class PreviewLoader(QObject):
             self.ready.emit(index, (), "")
         self._schedule()
 
-    def _schedule(self):
-        if self.busy or not self.active or not self.groups:
-            return
+    def _next_candidate(self):
+        n = len(self.groups)
+        if not n:
+            return None, False
         for offset in self.offsets:
-            index = (self.current + offset) % len(self.groups)
-            if index in self.cache:
-                continue
+            index = (self.current + offset) % n
+            if index not in self.cache and index not in self._in_flight:
+                return index, True
+        if not self.prewarm:
+            return None, False
+        target_fill = min(self.capacity, n)
+        if len(self.cache) + len(self._in_flight) >= target_fill:
+            return None, False
+        max_step = n // 2 + 1
+        for step in range(1, max_step + 1):
+            for offset in (step, -step):
+                index = (self.current + offset) % n
+                if index not in self.cache and index not in self._in_flight:
+                    return index, False
+        return None, False
+
+    def _schedule(self):
+        if not self.active or not self.groups:
+            return
+        prewarm_limit = max(1, self.max_workers - 1) if self.max_workers >= 2 else 1
+        while self._active_jobs < self.max_workers:
+            index, is_priority = self._next_candidate()
+            if index is None:
+                return
+            if not is_priority and self._active_jobs >= prewarm_limit:
+                return
             job = _Decode(self.generation, index, self.groups[index], self.limit)
             job.result.done.connect(self._finish, Qt.ConnectionType.QueuedConnection)
-            self.busy = True
+            self._active_jobs += 1
+            self._in_flight.add(index)
             QThreadPool.globalInstance().start(job)
-            return
 
     @Slot(int, int, object, str)
     def _finish(self, generation, index, images, error):
-        self.busy = False
+        self._active_jobs = max(0, self._active_jobs - 1)
+        if generation == self.generation:
+            self._in_flight.discard(index)
         if generation == self.generation and self.active:
-            # Discard obsolete results from rapid scrubbing before pixmap conversion.
+            # Discard obsolete results from rapid scrubbing unless prewarm has room.
             wanted = {(self.current + n) % len(self.groups) for n in self.offsets}
-            if index in wanted:
+            keep = index in wanted or (self.prewarm and len(self.cache) < self.capacity)
+            if keep:
                 sizes = tuple(_extract_orig_size(image) for image in images)
                 pixels = tuple(QPixmap.fromImage(image) for image in images)
                 self.cache[index] = (pixels, error)
@@ -142,6 +178,7 @@ class PreviewLoader(QObject):
                     victim = next(i for i in self.cache if i not in wanted)
                     del self.cache[victim]
                     self.orig_sizes.pop(victim, None)
+                self.cached.emit(index)
                 if index == self.current:
                     self.ready.emit(index, pixels, error)
         self._schedule()
