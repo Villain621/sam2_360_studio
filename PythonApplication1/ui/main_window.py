@@ -33,11 +33,24 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config import DEFAULT_BACKUP_TEMPLATE, KeyframePrompt, LOCAL_CFG_MAP, ProcessConfig, SAM2_HF_MODELS
+from config import (
+    DEFAULT_BACKUP_TEMPLATE,
+    DEFAULT_PRODUCT_NAME_TEMPLATE,
+    KeyframePrompt,
+    LOCAL_CFG_MAP,
+    ProcessConfig,
+    SAM2_HF_MODELS,
+)
 from core.task_manager import BatchTaskManager
-from core.task_scheduler import ACTIVE, TERMINAL, capture_sequence, task_display_names
+from core.task_scheduler import (
+    ACTIVE,
+    TERMINAL,
+    capture_sequence,
+    format_product_name,
+    task_display_names,
+)
 from ui.compare_widget import CompareSliderWidget
-from ui.effects import FlowBackdrop, MotionButton
+from ui.effects import FlowBackdrop, MotionButton, TaskStatusDelegate
 from ui.frame_dial import FrameDial
 from ui.preview_360_widget import Preview360Widget
 from ui.preview_loader import PreviewLoader
@@ -182,6 +195,7 @@ class MainWindow(QMainWindow):
             "theme": self._applied_theme,
             "motion_enabled": self._applied_motion,
             "backup_template": self.settings_dialog.backup_edit.text(),
+            "product_name_template": self.settings_dialog.product_name_edit.text(),
             "model_id": self.model_combo.currentData(),
             "local_checkpoint": self.local_ckpt_edit.text().strip(),
             "infer_max_size": self.infer_size_spin.value(),
@@ -197,6 +211,9 @@ class MainWindow(QMainWindow):
 
     def _apply_settings_snapshot(self, snapshot: dict) -> None:
         self.settings_dialog.backup_edit.setText(snapshot.get("backup_template", DEFAULT_BACKUP_TEMPLATE))
+        self.settings_dialog.product_name_edit.setText(
+            snapshot.get("product_name_template", DEFAULT_PRODUCT_NAME_TEMPLATE)
+        )
         motion = bool(snapshot.get("motion_enabled", True))
         self.settings_dialog.motion_checkbox.blockSignals(True)
         self.settings_dialog.motion_checkbox.setChecked(motion)
@@ -217,6 +234,7 @@ class MainWindow(QMainWindow):
         self.target_w_spin.setValue(int(snapshot.get("target_width", 1600)))
         self.target_h_spin.setValue(int(snapshot.get("target_height", 1600)))
         self.margin_spin.setValue(int(snapshot.get("margin_pct", 8)))
+        self._refresh_task_names()
 
     def _restore_preferences(self) -> None:
         language = self._settings.value("language", "zh-CN")
@@ -227,6 +245,7 @@ class MainWindow(QMainWindow):
             "language": language,
             "theme": theme,
             "backup_template": self._settings.value("backup_template", DEFAULT_BACKUP_TEMPLATE),
+            "product_name_template": self._settings.value("product_name_template", DEFAULT_PRODUCT_NAME_TEMPLATE),
             "motion_enabled": self._settings.value("motion_enabled", True, type=bool),
             "model_id": self._settings.value("model_id", self.model_combo.currentData()),
             "local_checkpoint": self._settings.value("local_checkpoint", ""),
@@ -271,6 +290,8 @@ class MainWindow(QMainWindow):
         self.preview_360_widget.set_theme(theme)
         self.prompt_canvas.set_theme(theme)
         self.frame_dial.set_theme(theme)
+        if hasattr(self, "_status_delegate"):
+            self._status_delegate.set_theme(theme)
         self.centralWidget().set_theme(theme)
         for button in self.findChildren(MotionButton):
             button.set_theme(theme)
@@ -280,6 +301,8 @@ class MainWindow(QMainWindow):
         self.centralWidget().set_motion_enabled(enabled)
         self.frame_dial.set_motion_enabled(enabled)
         self.compare_widget.set_motion_enabled(enabled)
+        if hasattr(self, "_status_delegate"):
+            self._status_delegate.set_motion_enabled(enabled)
         for button in self.findChildren(MotionButton):
             button.set_motion_enabled(enabled)
         if not self._applied_motion and hasattr(self, "_drawer_anim"):
@@ -297,6 +320,7 @@ class MainWindow(QMainWindow):
         self._committed_settings = self._collect_settings_snapshot()
         for key, value in self._committed_settings.items():
             self._settings.setValue(key, value)
+        self._refresh_task_names()
 
     def _save_preferences(self) -> None:
         self._apply_preferences()
@@ -703,15 +727,18 @@ class MainWindow(QMainWindow):
         task_layout = QVBoxLayout(self.task_group)
         self.task_tree = QTreeWidget()
         self.task_tree.setObjectName("taskTree")
-        self.task_tree.setColumnCount(3)
-        self.task_tree.setHeaderLabels(["产品目录", "状态", "进度"])
+        self.task_tree.setColumnCount(2)
+        self.task_tree.setHeaderLabels(["Product", "状态"])
+        self.task_tree.headerItem().setTextAlignment(1, Qt.AlignmentFlag.AlignCenter)
         self.task_tree.setRootIsDecorated(False)
         self.task_tree.setUniformRowHeights(True)
         self.task_tree.setAlternatingRowColors(True)
         self.task_tree.setMinimumHeight(180)
         self.task_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.task_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.task_tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.task_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.task_tree.setColumnWidth(1, 56)
+        self._status_delegate = TaskStatusDelegate(self.task_tree, self)
+        self.task_tree.setItemDelegateForColumn(1, self._status_delegate)
         self.task_tree.currentItemChanged.connect(self._on_task_selected)
         self.task_tree.itemClicked.connect(self._on_task_clicked)
         self.task_tree.itemDoubleClicked.connect(lambda *_: self._view_task_results())
@@ -768,9 +795,9 @@ class MainWindow(QMainWindow):
         prompt_tab = QWidget()
         pt_layout = QVBoxLayout(prompt_tab)
 
-        # Current-frame simulated scroll wheel and four compact, keyboard-accessible actions.
+        # Current-frame simulated scroll wheel and four compact, borderless keyboard-accessible actions.
         frame_bar = QHBoxLayout()
-        frame_bar.setSpacing(6)
+        frame_bar.setSpacing(4)
         self.frame_dial = FrameDial()
         self.frame_dial.currentIndexChanged.connect(self._on_keyframe_changed)
         frame_bar.addWidget(self.frame_dial, 1)
@@ -780,14 +807,14 @@ class MainWindow(QMainWindow):
         self.clear_cur_btn = MotionButton(icon_name="clear_frame")
         self.clear_all_btn = MotionButton(icon_name="clear_all")
         for button, slot, object_name in (
-            (self.clear_box_btn, self._on_clear_box, "iconAction"),
-            (self.undo_pt_btn, self._on_undo_point, "iconAction"),
-            (self.clear_cur_btn, self._on_clear_current_frame, "iconAction"),
-            (self.clear_all_btn, self._on_clear_all_frames, "clearAllAction"),
+            (self.clear_box_btn, self._on_clear_box, "frameIconAction"),
+            (self.undo_pt_btn, self._on_undo_point, "frameIconAction"),
+            (self.clear_cur_btn, self._on_clear_current_frame, "frameIconAction"),
+            (self.clear_all_btn, self._on_clear_all_frames, "frameClearAllAction"),
         ):
             button.setObjectName(object_name)
-            button.setFixedSize(36, 36)
-            button.setIconSize(QSize(20, 20))
+            button.setFixedSize(40, 40)
+            button.setIconSize(QSize(24, 24))
             button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             button.clicked.connect(slot)
             frame_bar.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1294,10 +1321,31 @@ class MainWindow(QMainWindow):
         self._refresh_queue_summary()
 
     def _refresh_task_names(self):
+        if not hasattr(self, "_task_rows"):
+            return
+        template = (
+            self.settings_dialog.product_name_edit.text()
+            if hasattr(self, "settings_dialog")
+            else DEFAULT_PRODUCT_NAME_TEMPLATE
+        )
         names = task_display_names(self._manager.tasks[i] for i in self._task_rows if i in self._manager.tasks)
         for task_id, item in self._task_rows.items():
-            if task_id in names:
-                item.setText(0, f"#{task_id} {names[task_id]}")
+            task = self._manager.tasks.get(task_id)
+            if task is None or task_id not in names:
+                continue
+            try:
+                label = format_product_name(template, task_id, task.directory, names[task_id])
+            except ValueError:
+                label = f"#{task_id} {names[task_id]}"
+            item.setText(0, label)
+
+    def _sync_status_spinner(self):
+        if hasattr(self, "_status_delegate"):
+            spinning = any(
+                t.status in TaskStatusDelegate.SPINNING_STATUSES
+                for t in self._manager.tasks.values()
+            )
+            self._status_delegate.set_spinning(spinning)
 
     def _task_status_text(self, status):
         zh = {
@@ -1325,10 +1373,21 @@ class MainWindow(QMainWindow):
         item = self._task_rows.get(task_id)
         if task is None or item is None:
             return
-        item.setText(1, self._task_status_text(task.status))
-        item.setText(2, f"{task.progress}%")
+        status_text = self._task_status_text(task.status)
+        if task.status in {"running", "preparing"}:
+            status_tip = (
+                f"{status_text} ({task.progress}%) · {task.stage}"
+                if task.stage
+                else f"{status_text} ({task.progress}%)"
+            )
+        else:
+            status_tip = f"{status_text} · {task.stage}" if task.stage else status_text
+        item.setText(1, "")
+        item.setData(1, Qt.ItemDataRole.UserRole, task.status)
         item.setToolTip(0, task.directory)
-        item.setToolTip(1, task.stage)
+        item.setToolTip(1, status_tip)
+        self._sync_status_spinner()
+        self.task_tree.viewport().update()
         if self._viewed_task_id == task_id and not task.results_valid:
             self._clear_result_preview()
         if task.status == "completed" and task.results_valid and task.processed_paths and task.backup_dir:
@@ -1365,6 +1424,7 @@ class MainWindow(QMainWindow):
         if item is not None:
             self.task_tree.takeTopLevelItem(self.task_tree.indexOfTopLevelItem(item))
             self._refresh_task_names()
+        self._sync_status_spinner()
         if self._viewed_task_id is None and self.tabs.currentIndex() in (1, 2):
             self.tabs.setCurrentIndex(0)
         self._refresh_selected_task()
@@ -1566,6 +1626,7 @@ class MainWindow(QMainWindow):
         self.task_cancel_all_btn.setEnabled(not self._closing_tasks and any(
             t.status in {"queued", "preparing", "running"} for t in self._manager.tasks.values()
         ))
+        self._sync_status_spinner()
         self._refresh_task_action_button()
         if self._closing_tasks and not self._manager.has_active_tasks:
             QTimer.singleShot(0, self.close)
@@ -1573,7 +1634,8 @@ class MainWindow(QMainWindow):
     def _translate_task_controls(self):
         english = self._applied_language == "en"
         self.task_group.setTitle("Task Queue" if english else "任务队列")
-        self.task_tree.setHeaderLabels(["Product Folder", "Status", "Progress"] if english else ["产品目录", "状态", "进度"])
+        self.task_tree.setHeaderLabels(["Product", "Status" if english else "状态"])
+        self.task_tree.headerItem().setTextAlignment(1, Qt.AlignmentFlag.AlignCenter)
         self.start_btn.setText("Add to Queue" if english else "添加到队列")
         self.log_btn.setText("Run Log" if english else "运行日志")
         self.settings_btn.setText("Settings" if english else "设置")

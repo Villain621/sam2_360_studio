@@ -211,12 +211,24 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # Auto-preview selection sync: when Task A completes while Task B (preparing) is selected,
     # Tab switches to 2 AND task_tree selects Task A so Confirm acts on Task A, not Task B.
+    from PySide6.QtCore import Qt, QSize
+    for b in (w.clear_box_btn, w.undo_pt_btn, w.clear_cur_btn, w.clear_all_btn):
+        assert b.objectName() in ("frameIconAction", "frameClearAllAction")
+        assert b.width() == 40 and b.height() == 40
+        assert b.iconSize() == QSize(24, 24)
+    assert w.task_tree.columnCount() == 2
+    assert w.task_tree.headerItem().text(0) == "Product"
+
     w._apply_language("zh-CN"); app.processEvents()
+    assert w.task_tree.headerItem().text(0) == "Product"
     w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
     w._submit_task(); app.processEvents()
     tid_a = w._selected_task_id()
     w._manager.tasks[tid_a].status = "running"
     w._manager.task_changed.emit(tid_a); app.processEvents()
+    assert w._task_rows[tid_a].text(1) == ""
+    assert w._task_rows[tid_a].data(1, Qt.ItemDataRole.UserRole) == "running"
+    assert w._status_delegate._timer.isActive()
 
     w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
     w._submit_task(); app.processEvents()
@@ -224,8 +236,22 @@ with tempfile.TemporaryDirectory() as tmp:
     assert tid_b != tid_a
     w._manager.tasks[tid_b].status = "preparing"
     w._manager.task_changed.emit(tid_b); app.processEvents()
-    assert w._task_rows[tid_b].text(1) == "预备中"
+    assert w._task_rows[tid_b].text(1) == ""
+    assert w._task_rows[tid_b].data(1, Qt.ItemDataRole.UserRole) == "preparing"
+    assert "预备中" in w._task_rows[tid_b].toolTip(1)
     assert w.task_action_btn.text() == "取消任务" and w.task_cancel_all_btn.isEnabled()
+
+    # Custom Product display template in Settings updates task_tree column 0 and validates placeholders.
+    w.settings_btn.click(); app.processEvents()
+    dialog.product_name_edit.setText("{invalid_placeholder}")
+    assert not dialog.save_button.isEnabled() and not dialog.apply_button.isEnabled()
+    dialog.product_name_edit.setText("{parent}/{folder}")
+    assert dialog.save_button.isEnabled()
+    dialog.save_button.click(); app.processEvents()
+    assert w._settings.value("product_name_template") == "{parent}/{folder}"
+    assert w._task_rows[tid_a].text(0) == f"{Path(tmp).name}/images"
+    # Render a frame with spinner & icons to ensure TaskStatusDelegate paints cleanly in both themes.
+    assert not w.grab().isNull()
 
     # Incremental log append check on selected task B
     w._manager.tasks[tid_b].logs.append("[10:00:01] line one")
@@ -244,6 +270,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert w._viewed_task_id == tid_a
     assert w._selected_task_id() == tid_a
     assert w.task_action_btn.text() == "确认"
+    assert not w._status_delegate._timer.isActive()
 
     # Keyboard selection (setCurrentItem without click) of preparing Task B switches back to Tab 0.
     w.task_tree.setCurrentItem(w._task_rows[tid_b]); app.processEvents()
@@ -262,4 +289,4 @@ with tempfile.TemporaryDirectory() as tmp:
     assert tid_a not in w._task_rows and tid_a not in w._auto_remove_on_finish
 
     w.close()
-    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, task-click, pipeline-queue, and footer tests passed.")
+    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, task-click, pipeline-queue, icons, Product-template, and footer tests passed.")

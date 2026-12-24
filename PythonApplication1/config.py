@@ -19,6 +19,7 @@ LOCAL_CFG_MAP: Dict[str, str] = {
 }
 
 DEFAULT_BACKUP_TEMPLATE = "backup_original_{date}_{time}"
+DEFAULT_PRODUCT_NAME_TEMPLATE = "#{id} {auto}"
 
 SUPPORTED_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
 

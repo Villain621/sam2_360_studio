@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import copy
 import os
+import string
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Deque, Dict, List, Optional, Tuple
 
-from config import ProcessConfig
+from config import DEFAULT_PRODUCT_NAME_TEMPLATE, ProcessConfig
 from core.restore import Replacement
 from core.file_manager import backup_name, scan_image_sequence
 
@@ -201,6 +202,47 @@ def task_display_names(tasks):
                 break
         names[task_id] = " / ".join(suffix)
     return names
+
+
+PRODUCT_NAME_FIELDS = frozenset({"id", "auto", "folder", "parent", "grandparent", "path"})
+
+
+def format_product_name(
+    template: str,
+    task_id: int,
+    directory: str,
+    auto_name: str = "",
+) -> str:
+    """Format a task queue Product display label from a user-defined template."""
+    raw = template if template is not None else DEFAULT_PRODUCT_NAME_TEMPLATE
+    if not raw or not raw.strip():
+        raise ValueError("显示模板不能为空。")
+    try:
+        parsed = list(string.Formatter().parse(raw))
+    except ValueError as exc:
+        raise ValueError("花括号格式不正确，请检查占位符。") from exc
+    for _, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if field_name not in PRODUCT_NAME_FIELDS or format_spec or conversion:
+            raise ValueError(
+                "仅支持占位符：{id}、{auto}、{folder}、{parent}、{grandparent}、{path}。"
+            )
+    path = Path(directory)
+    folder = path.name or str(path)
+    parent = path.parent.name or folder
+    grandparent = path.parent.parent.name or parent
+    rendered = raw.format(
+        id=task_id,
+        auto=auto_name or folder,
+        folder=folder,
+        parent=parent,
+        grandparent=grandparent,
+        path=str(path),
+    ).strip()
+    if not rendered:
+        raise ValueError("模板渲染结果不能为空。")
+    return rendered
 
 
 class TaskQueue:

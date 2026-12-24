@@ -1,8 +1,11 @@
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QLabel, QLineEdit
-from config import DEFAULT_BACKUP_TEMPLATE
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout,
+    QLabel, QLineEdit, QTabWidget, QVBoxLayout, QWidget,
+)
+from config import DEFAULT_BACKUP_TEMPLATE, DEFAULT_PRODUCT_NAME_TEMPLATE
 from core.file_manager import backup_name
-from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QTabWidget, QVBoxLayout, QWidget
+from core.task_scheduler import format_product_name
 from ui.effects import MotionButton
 
 
@@ -17,7 +20,7 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("设置")
-        self.resize(720, 620)
+        self.resize(720, 640)
 
         layout = QVBoxLayout(self)
         self.tabs = QTabWidget()
@@ -44,6 +47,7 @@ class SettingsDialog(QDialog):
         self.motion_checkbox.setChecked(True)
         self.motion_checkbox.toggled.connect(self.motion_changed.emit)
         self.general_layout.addRow(self.motion_checkbox)
+
         self.backup_dir = ""
         self.english = False
         self.backup_edit = QLineEdit(DEFAULT_BACKUP_TEMPLATE)
@@ -56,6 +60,18 @@ class SettingsDialog(QDialog):
         self.general_layout.addRow("备份命名模板:", self.backup_edit)
         self.general_layout.addRow(self.backup_hint)
         self.general_layout.addRow(self.backup_preview)
+
+        self.product_name_edit = QLineEdit(DEFAULT_PRODUCT_NAME_TEMPLATE)
+        self.product_name_edit.setClearButtonEnabled(True)
+        self.product_name_hint = QLabel()
+        self.product_name_preview = QLabel()
+        for label in (self.product_name_hint, self.product_name_preview):
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+        self.general_layout.addRow("Product 显示模板:", self.product_name_edit)
+        self.general_layout.addRow(self.product_name_hint)
+        self.general_layout.addRow(self.product_name_preview)
+
         self.tabs.addTab(self.general_page, "常规")
 
         self.model_page = QWidget()
@@ -81,6 +97,7 @@ class SettingsDialog(QDialog):
         layout.addLayout(self.action_row)
 
         self.backup_edit.textChanged.connect(self.refresh_backup_preview)
+        self.product_name_edit.textChanged.connect(self.refresh_backup_preview)
         self.set_language("zh-CN")
 
     def set_backup_dir(self, folder):
@@ -88,17 +105,34 @@ class SettingsDialog(QDialog):
         self.refresh_backup_preview()
 
     def refresh_backup_preview(self):
+        if self.backup_dir:
+            prefix = "Preview: " if self.english else "预览："
+        else:
+            prefix = "Example: " if self.english else "示例："
+
         try:
             name = backup_name(self.backup_dir or "ITEM-10001/spin", self.backup_edit.text())
-            if self.backup_dir:
-                prefix = "Preview: " if self.english else "预览："
-            else:
-                prefix = "Example: " if self.english else "示例："
             self.backup_preview.setText(prefix + name)
-            valid = True
+            backup_valid = True
         except ValueError as exc:
             self.backup_preview.setText("Invalid name or placeholder" if self.english else str(exc))
-            valid = False
+            backup_valid = False
+
+        try:
+            sample_dir = self.backup_dir or "2026/ITEM-10001/spin"
+            prod = format_product_name(
+                self.product_name_edit.text(),
+                task_id=1,
+                directory=sample_dir,
+                auto_name="ITEM-10001 / spin" if not self.backup_dir else "",
+            )
+            self.product_name_preview.setText(prefix + prod)
+            product_valid = True
+        except ValueError as exc:
+            self.product_name_preview.setText("Invalid display template" if self.english else str(exc))
+            product_valid = False
+
+        valid = backup_valid and product_valid
         self.apply_button.setEnabled(valid)
         self.save_button.setEnabled(valid)
 
@@ -113,6 +147,15 @@ class SettingsDialog(QDialog):
             "Duplicates get _2, _3, …" if english else
             "{folder} 当前目录 · {parent} 上级目录 · {date} 日期 · {time} 时间（以备份时为准）。"
             "重名自动追加 _2、_3 等序号。"
+        )
+        self.general_layout.labelForField(self.product_name_edit).setText(
+            "Product display template:" if english else "Product 显示模板:"
+        )
+        self.product_name_hint.setText(
+            "{id} task # · {auto} unique folder · {folder} folder · {parent} parent · "
+            "{grandparent} grandparent · {path} full path" if english else
+            "{id} 任务编号 · {auto} 自动去重目录 · {folder} 当前目录 · {parent} 上级目录 · "
+            "{grandparent} 上上级目录 · {path} 完整路径"
         )
         self.refresh_backup_preview()
         self.motion_checkbox.setText("Enable UI animation" if english else "启用界面动效")

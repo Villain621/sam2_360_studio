@@ -121,6 +121,27 @@ QPushButton#iconAction, QPushButton#clearAllAction {
    background-color: #252b35;
    border: 1px solid #384152;
 }
+QPushButton#frameIconAction, QPushButton#frameClearAllAction {
+   padding: 0px;
+   border: none;
+   border-radius: 8px;
+   background-color: transparent;
+}
+QPushButton#frameIconAction:hover {
+   background-color: rgba(140, 194, 255, 0.14);
+}
+QPushButton#frameIconAction:pressed {
+   background-color: rgba(140, 194, 255, 0.24);
+}
+QPushButton#frameClearAllAction:hover {
+   background-color: rgba(240, 104, 120, 0.16);
+}
+QPushButton#frameClearAllAction:pressed {
+   background-color: rgba(240, 104, 120, 0.26);
+}
+QPushButton#frameIconAction:disabled, QPushButton#frameClearAllAction:disabled {
+   background-color: transparent;
+}
 QPushButton#zoomIconBtn {
    padding: 0px;
    border: none;
@@ -371,6 +392,27 @@ QPushButton#iconAction, QPushButton#clearAllAction {
    border-radius: 8px;
    background-color: #f3f6fb;
    border: 1px solid #cbd5e3;
+}
+QPushButton#frameIconAction, QPushButton#frameClearAllAction {
+   padding: 0px;
+   border: none;
+   border-radius: 8px;
+   background-color: transparent;
+}
+QPushButton#frameIconAction:hover {
+   background-color: rgba(47, 116, 255, 0.10);
+}
+QPushButton#frameIconAction:pressed {
+   background-color: rgba(47, 116, 255, 0.18);
+}
+QPushButton#frameClearAllAction:hover {
+   background-color: rgba(224, 82, 99, 0.12);
+}
+QPushButton#frameClearAllAction:pressed {
+   background-color: rgba(224, 82, 99, 0.20);
+}
+QPushButton#frameIconAction:disabled, QPushButton#frameClearAllAction:disabled {
+   background-color: transparent;
 }
 QPushButton#zoomIconBtn {
    padding: 0px;

@@ -169,6 +169,21 @@ class TaskQueueTests(unittest.TestCase):
         picked, _ = self.queue.next_gpu_task(set(), {second.id}, gpu_slots=1)
         self.assertEqual(picked.id, second.id)
 
+    def test_format_product_name_templates(self):
+        from core.task_scheduler import format_product_name
+
+        sample = str(self.root / "2026" / "SKU-888" / "spin")
+        self.assertEqual(
+            format_product_name("#{id} {auto}", 3, sample, "SKU-888 / spin"),
+            "#3 SKU-888 / spin",
+        )
+        self.assertEqual(format_product_name("{parent}", 3, sample), "SKU-888")
+        self.assertEqual(format_product_name("{grandparent}/{parent}/{folder}", 3, sample), "2026/SKU-888/spin")
+        self.assertEqual(format_product_name("{path}", 3, sample), sample)
+        for bad in ("", "   ", "{unknown}", "{parent", "{parent!r}", "{id:03d}"):
+            with self.assertRaises(ValueError):
+                format_product_name(bad, 1, sample)
+
 
 if __name__ == "__main__":
     unittest.main()

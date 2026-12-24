@@ -10,7 +10,7 @@ from PySide6.QtGui import (
     QRadialGradient, QRegion,
 )
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QPushButton, QWidget
+from PySide6.QtWidgets import QPushButton, QStyle, QStyleOptionViewItem, QStyledItemDelegate, QWidget
 
 
 def _svg_icon(name: str, color: str, accent: str, fill: str) -> str:
@@ -125,22 +125,78 @@ def _svg_icon(name: str, color: str, accent: str, fill: str) -> str:
           <path d="M9.6 4.4v15.2" stroke="{color}" stroke-width="1.65"/>
           <path d="M13.2 9.2L16 12l-2.8 2.8" stroke="{color}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>"""
+    if name == "status_queued":
+        # Clean clock icon for tasks waiting in queue.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="8.2" fill="{fill}" stroke="{color}" stroke-width="1.85"/>
+          <path d="M12 7.5v4.7l3.1 1.9" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>"""
+    if name == "status_preparing":
+        # Stacked frames/layers icon for Stage 1 background CPU/IO preparation.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <path d="M12 3.8L3.8 8.1 12 12.4l8.2-4.3L12 3.8z" fill="{fill}" stroke="{color}" stroke-width="1.8" stroke-linejoin="round"/>
+          <path d="M3.8 12.2L12 16.5l8.2-4.3" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M3.8 16.2L12 20.5l8.2-4.3" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+        </svg>"""
+    if name == "status_completed":
+        # Soft-filled badge with crisp checkmark.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="8.4" fill="{fill}" stroke="{color}" stroke-width="1.85"/>
+          <path d="M8.1 12.2l2.6 2.6 5.2-5.4" stroke="{color}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>"""
+    if name == "status_failed":
+        # Soft-filled badge with crisp cross.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="8.4" fill="{fill}" stroke="{color}" stroke-width="1.85"/>
+          <path d="M9.1 9.1l5.8 5.8M14.9 9.1l-5.8 5.8" stroke="{color}" stroke-width="2.05" stroke-linecap="round"/>
+        </svg>"""
+    if name == "status_cancelled":
+        # Muted circle with diagonal slash.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="8.2" fill="{fill}" stroke="{color}" stroke-width="1.85"/>
+          <path d="M6.4 6.4l11.2 11.2" stroke="{color}" stroke-width="1.9" stroke-linecap="round"/>
+        </svg>"""
+    if name == "status_restored":
+        # Circular rewind arrow with center dot.
+        return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="8.0" fill="{fill}" stroke="none"/>
+          <path d="M4.8 12A7.2 7.2 0 1 1 7.1 17.3" stroke="{color}" stroke-width="1.85" stroke-linecap="round"/>
+          <path d="M4.4 7.7v4.5h4.5" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="12.2" cy="12" r="2.0" fill="{color}"/>
+        </svg>"""
     return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"></svg>'
 
 
-def _icon_pixmap(name: str, color: str, accent: str, fill: str) -> QPixmap:
+def _icon_pixmap(name: str, color: str, accent: str, fill: str, logical_size: int = 24) -> QPixmap:
     """Render SVG vector icon at 3x DPR for crisp Windows high-DPI displays."""
     svg = _svg_icon(name, color, accent, fill)
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
-    pixmap = QPixmap(72, 72)
+    px = max(12, int(logical_size)) * 3
+    pixmap = QPixmap(px, px)
     pixmap.setDevicePixelRatio(3.0)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    renderer.render(painter, QRectF(0, 0, 24, 24))
+    renderer.render(painter, QRectF(0, 0, logical_size, logical_size))
     painter.end()
     return pixmap
+
+
+def task_status_pixmap(status: str, theme: str = "dark", logical_size: int = 20) -> QPixmap:
+    """Render a theme-aware 3x-DPI status icon pixmap for the task queue."""
+    light = theme == "light"
+    palette = {
+        "queued": ("#64748b", "rgba(100,116,139,0.12)") if light else ("#94a3b8", "rgba(148,163,184,0.14)"),
+        "preparing": ("#0284c7", "rgba(2,132,199,0.16)") if light else ("#38bdf8", "rgba(56,189,248,0.18)"),
+        "completed": ("#16a34a", "rgba(22,163,74,0.14)") if light else ("#34d399", "rgba(52,211,153,0.16)"),
+        "failed": ("#dc2626", "rgba(220,38,38,0.14)") if light else ("#f87171", "rgba(248,113,113,0.16)"),
+        "cancelled": ("#64748b", "rgba(100,116,139,0.10)") if light else ("#94a3b8", "rgba(148,163,184,0.12)"),
+        "restored": ("#4f46e5", "rgba(79,70,229,0.13)") if light else ("#818cf8", "rgba(129,140,248,0.16)"),
+    }
+    color, fill = palette.get(status, palette["queued"])
+    icon_name = f"status_{status}" if status in palette else "status_queued"
+    return _icon_pixmap(icon_name, color, color, fill, logical_size=logical_size)
 
 
 def studio_icon(name: str, theme: str = "dark") -> QIcon:
@@ -260,10 +316,18 @@ class MotionButton(QPushButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.8, 0.8, -0.8, -0.8)
         light = self._theme == "light"
-        color = QColor("#2f74ff" if light else "#8dc4ff")
-        border = QColor(color)
-        border.setAlpha(round(105 * hover + 55 * press))
-        p.setPen(QPen(border, 1.2))
+        obj = self.objectName()
+        borderless = obj in ("frameIconAction", "frameClearAllAction", "zoomIconBtn", "sidebarToggleBtn")
+        if obj == "frameClearAllAction":
+            color = QColor("#e05263" if light else "#f06878")
+        else:
+            color = QColor("#2f74ff" if light else "#8dc4ff")
+        if borderless:
+            p.setPen(Qt.PenStyle.NoPen)
+        else:
+            border = QColor(color)
+            border.setAlpha(round(105 * hover + 55 * press))
+            p.setPen(QPen(border, 1.2))
         sheen = QLinearGradient(rect.topLeft(), rect.bottomLeft())
         top = QColor(color)
         top.setAlpha(round(23 * hover + 35 * press))
@@ -272,7 +336,7 @@ class MotionButton(QPushButton):
         sheen.setColorAt(0, top)
         sheen.setColorAt(1, bottom)
         p.setBrush(sheen)
-        p.drawRoundedRect(rect, 6.0, 6.0)
+        p.drawRoundedRect(rect, 8.0 if borderless else 6.0, 8.0 if borderless else 6.0)
         p.end()
 
 
@@ -367,3 +431,114 @@ class FlowBackdrop(QWidget):
             p.fillRect(QRectF(-1, -1, 2, 2), g)
             p.restore()
         p.end()
+
+
+class TaskStatusDelegate(QStyledItemDelegate):
+    """Draws icon-only task queue status cells with a shared-timer rotating spinner for active tasks."""
+
+    SPINNING_STATUSES = frozenset({"running", "cancelling", "restoring"})
+
+    def __init__(self, tree_widget, parent=None):
+        super().__init__(parent or tree_widget)
+        self._tree = tree_widget
+        self._theme = "dark"
+        self._motion_enabled = True
+        self._angle = 0
+        self._spinning = False
+        self._pixmap_cache = {}
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._tick)
+
+    def set_theme(self, theme: str) -> None:
+        if self._theme != theme:
+            self._theme = theme
+            self._pixmap_cache.clear()
+            self._tree.viewport().update()
+
+    def set_motion_enabled(self, enabled: bool) -> None:
+        self._motion_enabled = bool(enabled)
+        self._sync_timer()
+        self._tree.viewport().update()
+
+    def set_spinning(self, active: bool) -> None:
+        self._spinning = bool(active)
+        self._sync_timer()
+
+    def _sync_timer(self) -> None:
+        if self._spinning and self._motion_enabled:
+            if not self._timer.isActive():
+                self._timer.start()
+        elif self._timer.isActive():
+            self._timer.stop()
+
+    def _tick(self) -> None:
+        if not self._tree.isVisible():
+            return
+        self._angle = (self._angle + 24) % 360
+        self._tree.viewport().update()
+
+    def _pixmap_for(self, status: str) -> QPixmap:
+        key = (status, self._theme)
+        pix = self._pixmap_cache.get(key)
+        if pix is None:
+            pix = task_status_pixmap(status, self._theme, logical_size=20)
+            self._pixmap_cache[key] = pix
+        return pix
+
+    def sizeHint(self, option, index):
+        hint = super().sizeHint(option, index)
+        return QSize(max(hint.width(), 44), max(hint.height(), 36))
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        widget = opt.widget
+        if widget is not None:
+            widget.style().drawPrimitive(QStyle.PrimitiveElement.PE_PanelItemViewItem, opt, painter, widget)
+
+        status = str(index.data(Qt.ItemDataRole.UserRole) or "")
+        if not status:
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        center = QRectF(opt.rect).center()
+        if status in self.SPINNING_STATUSES:
+            light = self._theme == "light"
+            selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+            if status == "cancelling":
+                color = QColor("#d97706" if light else "#fbbf24")
+            elif status == "restoring":
+                color = QColor("#0891b2" if light else "#22d3ee")
+            elif selected and not light:
+                color = QColor("#ffffff")
+            else:
+                color = QColor("#2563eb" if light else "#60a5fa")
+
+            track = QColor(color)
+            track.setAlpha(48)
+            radius = 7.2
+            arc_rect = QRectF(-radius, -radius, radius * 2.0, radius * 2.0)
+
+            painter.translate(center)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(track, 2.2))
+            painter.drawEllipse(arc_rect)
+
+            painter.rotate(self._angle)
+            pen = QPen(color, 2.3)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawArc(arc_rect, 0, 250 * 16)
+        else:
+            pix = self._pixmap_for(status)
+            logical_w = pix.width() / pix.devicePixelRatio()
+            logical_h = pix.height() / pix.devicePixelRatio()
+            top_left = QPointF(center.x() - logical_w * 0.5, center.y() - logical_h * 0.5)
+            painter.drawPixmap(top_left, pix)
+
+        painter.restore()
