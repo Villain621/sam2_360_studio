@@ -209,5 +209,57 @@ with tempfile.TemporaryDirectory() as tmp:
     assert w._viewed_task_id is None and w.preview_360_widget.canvas._count == 0
     assert w.tabs.currentIndex() == 0
 
+    # Auto-preview selection sync: when Task A completes while Task B (preparing) is selected,
+    # Tab switches to 2 AND task_tree selects Task A so Confirm acts on Task A, not Task B.
+    w._apply_language("zh-CN"); app.processEvents()
+    w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
+    w._submit_task(); app.processEvents()
+    tid_a = w._selected_task_id()
+    w._manager.tasks[tid_a].status = "running"
+    w._manager.task_changed.emit(tid_a); app.processEvents()
+
+    w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
+    w._submit_task(); app.processEvents()
+    tid_b = w._selected_task_id()
+    assert tid_b != tid_a
+    w._manager.tasks[tid_b].status = "preparing"
+    w._manager.task_changed.emit(tid_b); app.processEvents()
+    assert w._task_rows[tid_b].text(1) == "预备中"
+    assert w.task_action_btn.text() == "取消任务" and w.task_cancel_all_btn.isEnabled()
+
+    # Incremental log append check on selected task B
+    w._manager.tasks[tid_b].logs.append("[10:00:01] line one")
+    w._manager.task_changed.emit(tid_b); app.processEvents()
+    assert w.log_box.toPlainText() == "[10:00:01] line one"
+    w._manager.tasks[tid_b].logs.append("[10:00:02] line two")
+    w._manager.task_changed.emit(tid_b); app.processEvents()
+    assert w.log_box.toPlainText() == "[10:00:01] line one\n[10:00:02] line two"
+
+    # Now Task A finishes while Task B is currently selected in the tree.
+    ta = w._manager.tasks[tid_a]
+    ta.status = "completed"; ta.progress = 100
+    ta.backup_dir = str(backup_dir); ta.processed_paths = [str(folder/f"{i}.png") for i in range(2)]
+    w._manager.task_changed.emit(tid_a); app.processEvents()
+    assert w.tabs.currentIndex() == 2
+    assert w._viewed_task_id == tid_a
+    assert w._selected_task_id() == tid_a
+    assert w.task_action_btn.text() == "确认"
+
+    # Keyboard selection (setCurrentItem without click) of preparing Task B switches back to Tab 0.
+    w.task_tree.setCurrentItem(w._task_rows[tid_b]); app.processEvents()
+    assert w.tabs.currentIndex() == 0
+    assert w._viewed_task_id is None and w._inspecting_task_id == tid_b
+
+    # Deferred confirm removal: if remove() initially returns False (worker thread exiting),
+    # confirming queues _auto_remove_on_finish and removes as soon as queue_changed fires.
+    w.task_tree.setCurrentItem(w._task_rows[tid_a]); app.processEvents()
+    orig_remove = w._manager.remove
+    w._manager.remove = lambda _id: False
+    w._run_selected_task_action(); app.processEvents()
+    assert tid_a in w._auto_remove_on_finish and tid_a in w._task_rows
+    w._manager.remove = orig_remove
+    w._manager.queue_changed.emit(); app.processEvents()
+    assert tid_a not in w._task_rows and tid_a not in w._auto_remove_on_finish
+
     w.close()
-    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, task-click, and footer tests passed.")
+    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, task-click, pipeline-queue, and footer tests passed.")

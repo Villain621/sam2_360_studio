@@ -1,4 +1,4 @@
-"""Exercise queued Qt signal routing without running real models (optional dependencies)."""
+"""Exercise queued Qt signal routing and 3-stage pipeline handoff without real models (optional dependencies)."""
 import os
 import tempfile
 import time
@@ -19,21 +19,33 @@ except ImportError:
 from config import ProcessConfig
 from core.task_scheduler import GIB, GPUStats
 
+
+class _DummyPrepared:
+    def __init__(self, backup_dir=""):
+        self.backup_dir = backup_dir
+        self.cleaned = False
+
+    def cleanup(self):
+        self.cleaned = True
+
+
 if QT_AVAILABLE:
-    class FakeWorker(QThread):
+    class FakePrepWorker(QThread):
         log_signal = Signal(str)
         progress_signal = Signal(int, str)
-        finished_signal = Signal(str, list)
+        prepared_signal = Signal(object)
         error_signal = Signal(str)
         cancelled_signal = Signal(str)
         instances = []
 
-        def __init__(self, config, expected_files=None, device=None, parent=None):
+        def __init__(self, config, expected_files=None, parent=None):
             super().__init__(parent)
             self.config = config
             self.expected_files = expected_files
+            self.backup_dir = ""
             self.release = Event()
             self.cancelled = False
+            self.prepared = _DummyPrepared("backup_prep")
             self.instances.append(self)
 
         def cancel(self):
@@ -41,9 +53,46 @@ if QT_AVAILABLE:
             self.release.set()
 
         def run(self):
-            self.log_signal.emit(self.config.input_dir)
-            self.progress_signal.emit(50, "fake")
+            self.progress_signal.emit(15, "fake prep")
             self.release.wait(5)
+            if self.cancelled:
+                self.prepared.cleanup()
+                self.cancelled_signal.emit("prep cancel")
+            else:
+                self.prepared_signal.emit(self.prepared)
+
+    class FakeWorker(QThread):
+        log_signal = Signal(str)
+        progress_signal = Signal(int, str)
+        gpu_released_signal = Signal()
+        finished_signal = Signal(str, list)
+        error_signal = Signal(str)
+        cancelled_signal = Signal(str)
+        instances = []
+
+        def __init__(self, config, expected_files=None, device=None, prepared=None, profile=None, parent=None):
+            super().__init__(parent)
+            self.config = config
+            self.expected_files = expected_files
+            self.prepared = prepared
+            self.profile = profile
+            self.gpu_release = Event()
+            self.write_release = Event()
+            self.cancelled = False
+            self.instances.append(self)
+
+        def cancel(self):
+            self.cancelled = True
+            self.gpu_release.set()
+            self.write_release.set()
+
+        def run(self):
+            self.log_signal.emit(self.config.input_dir)
+            self.progress_signal.emit(50, "fake gpu")
+            self.gpu_release.wait(5)
+            self.gpu_released_signal.emit()
+            if not self.cancelled:
+                self.write_release.wait(5)
             if self.cancelled:
                 self.cancelled_signal.emit("cancel")
             else:
@@ -56,18 +105,22 @@ class QtManagerTests(unittest.TestCase):
         self.app = QCoreApplication.instance() or QCoreApplication([])
         self.tmp = tempfile.TemporaryDirectory()
         FakeWorker.instances.clear()
+        FakePrepWorker.instances.clear()
         self.manager = BatchTaskManager(
-            worker_factory=FakeWorker, device=torch.device("cuda", 0),
-            stats_provider=lambda: GPUStats(24 * GIB, 24 * GIB),
+            worker_factory=FakeWorker,
+            prep_worker_factory=FakePrepWorker,
+            device=torch.device("cuda", 0),
+            stats_provider=lambda: GPUStats(3 * GIB, 4 * GIB),
         )
 
     def tearDown(self):
         self.manager.cancel_all(closing=True)
-        # Explicitly let any fake worker go; remove all thread references safely.
-        for worker in list(self.manager._workers.values()):
+        for worker in list(self.manager._prep_workers.values()):
             worker.release.set()
+        for worker in list(self.manager._workers.values()):
+            worker.gpu_release.set()
+            worker.write_release.set()
         self._until(lambda: self.manager.running_count == 0)
-        self.manager._poll_timer.stop()
         self.manager.deleteLater()
         self.app.processEvents()
         self.tmp.cleanup()
@@ -85,18 +138,24 @@ class QtManagerTests(unittest.TestCase):
         (folder / "frame.jpg").write_bytes(b"fake")
         return self.manager.submit(ProcessConfig(str(folder), model_id="sam2.1-hiera-tiny"))
 
-    def test_two_workers_independent_progress_and_completion(self):
-        one, two = self._new("one"), self._new("two")
-        self.assertEqual(self.manager.running_count, 2)
-        self._until(lambda: all(self.manager.tasks[i].progress == 50 for i in (one, two)))
-        self.manager._workers[one].release.set()
+    def test_three_stage_pipeline_overlap(self):
+        one, two, three = self._new("one"), self._new("two"), self._new("three")
+        self.assertEqual(self.manager.tasks[one].status, "running")
+        self.assertEqual(self.manager.tasks[two].status, "preparing")
+        self.assertEqual(self.manager.tasks[three].status, "queued")
+        # Finish Stage 1 prep for Task 2 while Task 1 holds GPU
+        self.manager._prep_workers[two].release.set()
+        self._until(lambda: two in self.manager._ready_prepared)
+        # Task 1 releases GPU before Stage 3 finishes -> Task 2 grabs GPU immediately & Task 3 starts prep
+        self.manager._workers[one].gpu_release.set()
+        self._until(lambda: self.manager.tasks[two].status == "running")
+        self.assertEqual(self.manager.tasks[three].status, "preparing")
+        self.assertIsNotNone(self.manager._workers[two].prepared)
+        # Complete Task 1 Stage 3 write
+        self.manager._workers[one].write_release.set()
         self._until(lambda: self.manager.tasks[one].status == "completed" and one not in self.manager._workers)
-        self.assertEqual(self.manager.tasks[two].status, "running")
-        self.assertTrue(self.manager.tasks[one].processed_paths[0].endswith("one"))
-        self.manager.cancel(two)
-        self._until(lambda: self.manager.tasks[two].status == "cancelled" and not self.manager.running_count)
 
-    def test_queued_cancel_and_close(self):
+    def test_queued_and_preparing_cancel_and_close(self):
         ids = [self._new(str(i)) for i in range(4)]
         self.assertEqual(self.manager.tasks[ids[3]].status, "queued")
         self.manager.cancel(ids[3])

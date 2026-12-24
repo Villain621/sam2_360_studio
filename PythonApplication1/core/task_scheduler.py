@@ -1,4 +1,4 @@
-"""Pure-Python task snapshots and conservative resource admission policy."""
+"""Pure-Python task snapshots, startup VRAM profiling, and pipeline scheduling."""
 from __future__ import annotations
 
 import copy
@@ -13,8 +13,88 @@ from core.restore import Replacement
 from core.file_manager import backup_name, scan_image_sequence
 
 GIB = 1024 ** 3
-ACTIVE = {"queued", "running", "cancelling", "restoring"}
+ACTIVE = {"queued", "preparing", "running", "cancelling", "restoring"}
 TERMINAL = {"completed", "cancelled", "failed", "restored"}
+
+
+@dataclass(frozen=True)
+class VRAMProfile:
+    """Startup hardware profile locking GPU residency, tile batch size, and pipeline slots."""
+    device_type: str
+    total_bytes: int = 0
+    free_bytes: int = 0
+    tier: str = "cpu"                # "cpu" | "low" (<=6G) | "medium" (6-14G) | "high" (>=14G)
+    gpu_slots: int = 1
+    prep_slots: int = 1
+    vitmatte_batch_size: int = 1
+    keep_sam2_resident: bool = False
+    keep_vitmatte_resident: bool = False
+    write_queue_size: int = 4
+
+    @classmethod
+    def from_device(cls, device_type: str, total_bytes: int = 0, free_bytes: int = 0) -> "VRAMProfile":
+        dtype = (device_type or "cpu").lower()
+        if dtype != "cuda" or total_bytes <= 0:
+            return cls(
+                device_type=dtype,
+                total_bytes=max(0, int(total_bytes)),
+                free_bytes=max(0, int(free_bytes)),
+                tier="cpu" if dtype == "cpu" else "low",
+                gpu_slots=1,
+                prep_slots=1,
+                vitmatte_batch_size=1,
+                keep_sam2_resident=False,
+                keep_vitmatte_resident=False,
+            )
+        total_gib = total_bytes / float(GIB)
+        if total_gib <= 6.5:
+            return cls(
+                device_type="cuda",
+                total_bytes=int(total_bytes),
+                free_bytes=int(free_bytes),
+                tier="low",
+                gpu_slots=1,
+                prep_slots=1,
+                vitmatte_batch_size=2,
+                keep_sam2_resident=False,
+                keep_vitmatte_resident=False,
+            )
+        if total_gib < 14.5:
+            return cls(
+                device_type="cuda",
+                total_bytes=int(total_bytes),
+                free_bytes=int(free_bytes),
+                tier="medium",
+                gpu_slots=1,
+                prep_slots=1,
+                vitmatte_batch_size=4,
+                keep_sam2_resident=True,
+                keep_vitmatte_resident=False,
+            )
+        return cls(
+            device_type="cuda",
+            total_bytes=int(total_bytes),
+            free_bytes=int(free_bytes),
+            tier="high",
+            gpu_slots=1,
+            prep_slots=1,
+            vitmatte_batch_size=8,
+            keep_sam2_resident=True,
+            keep_vitmatte_resident=True,
+        )
+
+    def summary(self, english: bool = False) -> str:
+        if self.device_type != "cuda":
+            label = self.device_type.upper()
+            return f"{label}: pipeline" if english else f"{label} 流水线模式"
+        if self.total_bytes <= 0:
+            return "GPU: pipeline" if english else "GPU 流水线模式"
+        gib = self.total_bytes / float(GIB)
+        if english:
+            tier_en = {"low": "Low VRAM", "medium": "Balanced", "high": "Resident"}.get(self.tier, "Pipeline")
+            return f"GPU: {gib:.1f} GiB ({tier_en} · tile×{self.vitmatte_batch_size})"
+        tier_zh = {"low": "低显存流水线", "medium": "中显存流水线", "high": "大显存常驻流水线"}.get(self.tier, "流水线")
+        return f"显卡 {gib:.1f} GiB（{tier_zh} · 切片×{self.vitmatte_batch_size}）"
 
 
 @dataclass(frozen=True)
@@ -149,8 +229,31 @@ class TaskQueue:
     def active(self) -> List[TaskRecord]:
         return [t for t in self.tasks.values() if t.status in ACTIVE]
 
+    def next_prep_task(self, preparing_ids, ready_ids, max_lookahead: int = 1) -> Optional[TaskRecord]:
+        """Pick the earliest queued task to pre-prepare on CPU/IO while GPU is busy."""
+        in_prep_or_ready = len(set(preparing_ids) | set(ready_ids))
+        if in_prep_or_ready >= max_lookahead:
+            return None
+        return next((t for t in self.tasks.values() if t.status == "queued"), None)
+
+    def next_gpu_task(self, gpu_busy_ids, ready_ids, gpu_slots: int = 1) -> Tuple[Optional[TaskRecord], str]:
+        """FIFO single-GPU-slot admission. Prefers already-prepared tasks in FIFO order."""
+        if len(list(gpu_busy_ids)) >= max(1, gpu_slots):
+            return None, "等待当前 GPU 推理完成"
+        ready_set = set(ready_ids)
+        # Preserve strict FIFO: if the oldest non-started task is already prepared, launch it;
+        # if it is currently preparing on CPU, wait briefly so we don't reorder behind it.
+        for task in self.tasks.values():
+            if task.id in ready_set and task.status in {"queued", "preparing"}:
+                return task, ""
+            if task.status == "preparing":
+                return None, "正在后台预备当前任务…"
+            if task.status == "queued":
+                return task, ""
+        return None, ""
+
     def next_task(self, running_ids, device_type: str, stats: Optional[GPUStats]) -> Tuple[Optional[TaskRecord], str]:
-        """FIFO admission. No worker/Qt dependencies; running includes threads still exiting."""
+        """Legacy FIFO admission kept for compatibility; single-GPU pipeline uses next_gpu_task."""
         pending = next((t for t in self.tasks.values() if t.status == "queued"), None)
         if pending is None:
             return None, ""
@@ -168,11 +271,13 @@ class TaskQueue:
         need = pending.gpu_bytes
         if committed + need + stats.headroom <= stats.capacity:
             return pending, "显存保护：使用串行模式" if self.serial_after_oom else ""
-        # Estimates gate concurrency only. Never indefinitely queue the first
-        # worker over a prediction, even when desktop apps use part of a 4 GiB GPU.
         if not running:
             return pending, "估算超出可用预算，本程序独占 GPU 运行一个任务，仍可能显存不足"
         return None, "等待当前 GPU 任务结束或显存释放"
+
+    def mark_preparing(self, task: TaskRecord) -> None:
+        task.status = "preparing"
+        task.stage = "正在后台预备…"
 
     def mark_started(self, task: TaskRecord) -> None:
         # Older results in the same directory reference mutable output paths.

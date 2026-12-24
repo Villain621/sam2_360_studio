@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import shutil
 import tempfile
 from threading import Lock
@@ -15,6 +16,29 @@ from core.file_manager import load_image_rgb
 
 
 _MODEL_LOAD_LOCK = Lock()
+
+
+@dataclass
+class PreparedStream:
+    """CPU-prepared temporary JPEG frame stream handed off from Stage 1 to GPU Stage 2."""
+    temp_dir: tempfile.TemporaryDirectory
+    active_prompts: Dict[int, KeyframePrompt]
+    min_k: int
+    use_closed_loop: bool
+    base_ring: List[int]
+    orig_shapes: List[Tuple[int, int]]
+    scales: List[float]
+    frame_bounds: List[Tuple[int, int, int, int]]
+    roi_bounds: Optional[List[Tuple[int, int, int, int]]]
+    _cleaned: bool = False
+
+    def cleanup(self) -> None:
+        if not self._cleaned:
+            self._cleaned = True
+            try:
+                self.temp_dir.cleanup()
+            except Exception:
+                pass
 
 
 class SAM2SequenceTracker:
@@ -89,8 +113,8 @@ class SAM2SequenceTracker:
 
         self._loaded_signature = signature
 
+    @staticmethod
     def _prepare_jpeg_stream(
-        self,
         image_paths: List[Path],
         temp_dir: Path,
         max_size: int,
@@ -278,27 +302,24 @@ class SAM2SequenceTracker:
         logits_smooth = cv2.GaussianBlur(logits_full, (3, 3), sigmaX=0.6, sigmaY=0.6)
         return logits_smooth > 0.0
 
-    def track_sequence(
-        self,
+    @classmethod
+    def prepare_stream(
+        cls,
         image_paths: List[Path],
         config: ProcessConfig,
+        log: Optional[Callable[[str], None]] = None,
         stage_progress_cb: Optional[Callable[[str, int, int], None]] = None,
         is_cancelled_cb: Optional[Callable[[], bool]] = None,
-    ) -> Dict[int, np.ndarray]:
-        """
-        执行全序列多关键帧 SAM 2 360° 闭环双向追踪，返回 {frame_idx: binary_mask_bool (orig_h, orig_w)}。
-        """
-        self.load_model(config)
-        if is_cancelled_cb and is_cancelled_cb():
-            return {}
+    ) -> Optional[PreparedStream]:
+        """在 CPU/IO 阶段预构建 SAM 2 所需的环形 JPEG 帧流与 ROI 元数据。"""
+        emit = log or (lambda msg: None)
         total = len(image_paths)
-        if total == 0:
-            return {}
+        if total == 0 or (is_cancelled_cb and is_cancelled_cb()):
+            return None
 
-        masks_orig_res: Dict[int, np.ndarray] = {}
-
-        with tempfile.TemporaryDirectory(prefix="sam2_360_stream_") as tmp_dir_str:
-            tmp_dir = Path(tmp_dir_str)
+        temp_dir = tempfile.TemporaryDirectory(prefix="sam2_360_stream_")
+        try:
+            tmp_dir = Path(temp_dir.name)
             active_prompts: Dict[int, KeyframePrompt] = {
                 idx: kp
                 for idx, kp in config.keyframe_prompts.items()
@@ -308,14 +329,14 @@ class SAM2SequenceTracker:
             use_closed_loop = config.enable_bidirectional and total >= 2
             base_ring = [(min_k + offset) % total for offset in range(total)]
 
-            roi_bounds = self._build_roi_bounds(
+            roi_bounds = cls._build_roi_bounds(
                 image_paths, active_prompts, config.roi_margin_ratio
             )
             if roi_bounds is not None:
-                self.log("已根据关键帧框选生成 360° 闭环插值 ROI，裁剪并放大后送入 SAM 2 推理。")
-            self.log(f"正在构建临时视频帧流 ({total} 帧, 推理长边上限: {config.infer_max_size}px)...")
+                emit("已根据关键帧框选生成 360° 闭环插值 ROI，裁剪并放大后送入 SAM 2 推理。")
+            emit(f"正在构建临时视频帧流 ({total} 帧, 推理长边上限: {config.infer_max_size}px)...")
 
-            orig_shapes, scales, frame_bounds = self._prepare_jpeg_stream(
+            orig_shapes, scales, frame_bounds = cls._prepare_jpeg_stream(
                 image_paths=image_paths,
                 temp_dir=tmp_dir,
                 max_size=config.infer_max_size,
@@ -331,17 +352,73 @@ class SAM2SequenceTracker:
             )
 
             if is_cancelled_cb and is_cancelled_cb():
-                return {}
+                temp_dir.cleanup()
+                return None
 
-            # 整理有效关键帧 Prompt
             if not active_prompts:
-                # 若未作任何标注，自动使用第 1 帧中心点作为保底前景 Prompt
                 h0, w0 = orig_shapes[0]
                 active_prompts[0] = KeyframePrompt(
                     points=[(w0 * 0.5, h0 * 0.5)],
                     labels=[1],
                 )
-                self.log("未检测到手动框选或标点，自动使用第 1 帧中心点作为前景 Prompt。")
+                emit("未检测到手动框选或标点，自动使用第 1 帧中心点作为前景 Prompt。")
+
+            return PreparedStream(
+                temp_dir=temp_dir,
+                active_prompts=active_prompts,
+                min_k=min_k,
+                use_closed_loop=use_closed_loop,
+                base_ring=base_ring,
+                orig_shapes=orig_shapes,
+                scales=scales,
+                frame_bounds=frame_bounds,
+                roi_bounds=roi_bounds,
+            )
+        except Exception:
+            temp_dir.cleanup()
+            raise
+
+    def track_sequence(
+        self,
+        image_paths: List[Path],
+        config: ProcessConfig,
+        stage_progress_cb: Optional[Callable[[str, int, int], None]] = None,
+        is_cancelled_cb: Optional[Callable[[], bool]] = None,
+        prepared: Optional[PreparedStream] = None,
+    ) -> Dict[int, np.ndarray]:
+        """
+        执行全序列多关键帧 SAM 2 360° 闭环双向追踪，返回 {frame_idx: binary_mask_bool (orig_h, orig_w)}。
+        """
+        stream = prepared
+        try:
+            self.load_model(config)
+            if is_cancelled_cb and is_cancelled_cb():
+                return {}
+            total = len(image_paths)
+            if total == 0:
+                return {}
+
+            if stream is None:
+                stream = self.prepare_stream(
+                    image_paths=image_paths,
+                    config=config,
+                    log=self.log,
+                    stage_progress_cb=stage_progress_cb,
+                    is_cancelled_cb=is_cancelled_cb,
+                )
+                if stream is None:
+                    return {}
+            else:
+                self.log("已复用后台预备的视频帧流，直接进入 SAM 2 追踪。")
+
+            tmp_dir = Path(stream.temp_dir.name)
+            active_prompts = stream.active_prompts
+            min_k = stream.min_k
+            use_closed_loop = stream.use_closed_loop
+            base_ring = stream.base_ring
+            orig_shapes = stream.orig_shapes
+            scales = stream.scales
+            frame_bounds = stream.frame_bounds
 
             sorted_keys = sorted(active_prompts.keys())
             stream_len = total + 1 if use_closed_loop else total
@@ -444,12 +521,21 @@ class SAM2SequenceTracker:
                     _run_pass(stream_len - 1, reverse=True, store=logits_rev, tag="SAM 2 反向追踪")
 
                 self.predictor.reset_state(inference_state)
+        finally:
+            if stream is not None:
+                stream.cleanup()
 
         if self.device.type == "cuda":
-            torch.cuda.empty_cache()
+            try:
+                with torch.cuda.device(self.device):
+                    torch.cuda.empty_cache()
+            except Exception:
+                torch.cuda.empty_cache()
 
         if is_cancelled_cb and is_cancelled_cb():
             return {}
+
+        masks_orig_res: Dict[int, np.ndarray] = {}
 
         # 3. 按环形关键帧距离加权融合正反向 Logits，并还原回原图帧索引与分辨率
         fused_count = 0

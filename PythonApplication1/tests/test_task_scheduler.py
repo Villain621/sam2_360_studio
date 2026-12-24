@@ -116,6 +116,59 @@ class TaskQueueTests(unittest.TestCase):
         self.assertTrue(self.queue.remove(first.id))
         self.assertFalse(self.queue.remove(second.id))
 
+    def test_vram_profile_tiers(self):
+        from core.task_scheduler import VRAMProfile
+
+        ada_4g = VRAMProfile.from_device("cuda", 4 * GIB, 3 * GIB)
+        self.assertEqual(ada_4g.tier, "low")
+        self.assertEqual(ada_4g.gpu_slots, 1)
+        self.assertEqual(ada_4g.prep_slots, 1)
+        self.assertEqual(ada_4g.vitmatte_batch_size, 2)
+        self.assertFalse(ada_4g.keep_sam2_resident)
+        self.assertFalse(ada_4g.keep_vitmatte_resident)
+        self.assertIn("4.0 GiB", ada_4g.summary(english=False))
+        self.assertIn("tile×2", ada_4g.summary(english=True))
+
+        mid_12g = VRAMProfile.from_device("cuda", 12 * GIB, 10 * GIB)
+        self.assertEqual(mid_12g.tier, "medium")
+        self.assertEqual(mid_12g.vitmatte_batch_size, 4)
+        self.assertTrue(mid_12g.keep_sam2_resident)
+        self.assertFalse(mid_12g.keep_vitmatte_resident)
+
+        hi_24g = VRAMProfile.from_device("cuda", 24 * GIB, 22 * GIB)
+        self.assertEqual(hi_24g.tier, "high")
+        self.assertEqual(hi_24g.vitmatte_batch_size, 8)
+        self.assertTrue(hi_24g.keep_sam2_resident)
+        self.assertTrue(hi_24g.keep_vitmatte_resident)
+
+        cpu = VRAMProfile.from_device("cpu")
+        self.assertEqual(cpu.tier, "cpu")
+        self.assertEqual(cpu.vitmatte_batch_size, 1)
+        self.assertFalse(cpu.keep_sam2_resident)
+
+    def test_pipeline_fifo_and_preparing_exclusivity(self):
+        first, second, third = self.add(0), self.add(1), self.add(2)
+        # GPU idle -> first task admitted
+        picked, _ = self.queue.next_gpu_task(set(), set(), gpu_slots=1)
+        self.assertEqual(picked.id, first.id)
+        self.queue.mark_started(first)
+        # GPU busy -> second task picked for CPU prep lookahead (limit 1)
+        prep = self.queue.next_prep_task(set(), set(), max_lookahead=1)
+        self.assertEqual(prep.id, second.id)
+        self.queue.mark_preparing(second)
+        # Same directory rejected while preparing
+        with self.assertRaises(ValueError):
+            self.add(1)
+        # Lookahead full -> third stays queued
+        self.assertIsNone(self.queue.next_prep_task({second.id}, set(), max_lookahead=1))
+        # If GPU finishes while second is still preparing, FIFO waits instead of overtaking with third
+        picked, reason = self.queue.next_gpu_task(set(), set(), gpu_slots=1)
+        self.assertIsNone(picked)
+        self.assertIn("预备", reason)
+        # Once second is ready, GPU immediately admits second
+        picked, _ = self.queue.next_gpu_task(set(), {second.id}, gpu_slots=1)
+        self.assertEqual(picked.id, second.id)
+
 
 if __name__ == "__main__":
     unittest.main()

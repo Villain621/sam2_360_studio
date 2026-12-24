@@ -52,6 +52,20 @@ class ViTMatteRefiner:
         self.model = model.to(self.device).eval()
         self.log("ViTMatte 模型加载完成。")
 
+    def unload_model(self) -> None:
+        self.model = None
+        self.processor = None
+        if self.device.type == "cuda":
+            try:
+                with torch.cuda.device(self.device):
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _is_oom(exc: Exception) -> bool:
+        return isinstance(exc, getattr(torch.cuda, "OutOfMemoryError", ())) or "out of memory" in str(exc).lower()
+
     @staticmethod
     def _make_trimap(mask_u8: np.ndarray, dilation_radius: int, erosion_radius: int) -> np.ndarray:
         binary = (mask_u8 > 127).astype(np.uint8) * 255
@@ -66,6 +80,16 @@ class ViTMatteRefiner:
         trimap[eroded > 0] = 255
         return trimap
 
+    def _run_tile_batch(self, batch_tiles) -> np.ndarray:
+        images = [Image.fromarray(item[0]) for item in batch_tiles]
+        trimaps = [Image.fromarray(item[1]) for item in batch_tiles]
+        inputs = self.processor(images=images, trimaps=trimaps, return_tensors="pt")
+        inputs = {name: tensor.to(self.device) for name, tensor in inputs.items()}
+        if self.device.type == "cuda":
+            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                return self.model(**inputs).alphas[:, 0].float().cpu().numpy()
+        return self.model(**inputs).alphas[:, 0].float().cpu().numpy()
+
     @torch.inference_mode()
     def refine(
         self,
@@ -76,7 +100,9 @@ class ViTMatteRefiner:
         context_margin: int = 48,
         tile_size: int = 512,
         tile_overlap: int = 128,
-    ) -> np.ndarray:
+        batch_size: int = 1,
+        is_cancelled_cb: Optional[Callable[[], bool]] = None,
+    ) -> Optional[np.ndarray]:
         height, width = mask_u8.shape[:2]
         ys, xs = np.nonzero(mask_u8 > 127)
         if xs.size == 0:
@@ -92,6 +118,8 @@ class ViTMatteRefiner:
         y1 = max(0, int(unknown_y.min()) - context_margin)
         x2 = min(width, int(unknown_x.max()) + context_margin + 1)
         y2 = min(height, int(unknown_y.max()) + context_margin + 1)
+        if is_cancelled_cb and is_cancelled_cb():
+            return None
         self._load_model()
         tile_size = max(128, int(tile_size))
         stride = max(1, tile_size - int(np.clip(tile_overlap, 0, tile_size - 1)))
@@ -101,8 +129,8 @@ class ViTMatteRefiner:
         start_ys = list(range(y1, max(y1 + 1, y2 - tile_height + 1), stride))
         start_xs.append(max(x1, x2 - tile_width))
         start_ys.append(max(y1, y2 - tile_height))
-        alpha_sum = np.zeros((y2 - y1, x2 - x1), dtype=np.float32)
-        alpha_count = np.zeros((y2 - y1, x2 - x1), dtype=np.uint16)
+
+        pending_tiles = []
         for tile_y in sorted(set(start_ys)):
             for tile_x in sorted(set(start_xs)):
                 tile_x2 = min(x2, tile_x + tile_width)
@@ -116,34 +144,38 @@ class ViTMatteRefiner:
                 pad_right = tile_size - image_crop.shape[1]
                 if pad_bottom > 0 or pad_right > 0:
                     image_crop = cv2.copyMakeBorder(
-                        image_crop,
-                        0,
-                        pad_bottom,
-                        0,
-                        pad_right,
-                        cv2.BORDER_REPLICATE,
+                        image_crop, 0, pad_bottom, 0, pad_right, cv2.BORDER_REPLICATE,
                     )
                     trimap_crop = cv2.copyMakeBorder(
-                        trimap_crop,
-                        0,
-                        pad_bottom,
-                        0,
-                        pad_right,
-                        cv2.BORDER_CONSTANT,
-                        value=0,
+                        trimap_crop, 0, pad_bottom, 0, pad_right, cv2.BORDER_CONSTANT, value=0,
                     )
-                inputs = self.processor(
-                    images=Image.fromarray(image_crop),
-                    trimaps=Image.fromarray(trimap_crop),
-                    return_tensors="pt",
-                )
-                inputs = {name: tensor.to(self.device) for name, tensor in inputs.items()}
-                if self.device.type == "cuda":
-                    with torch.autocast(device_type="cuda", dtype=torch.float16):
-                        tile_alpha = self.model(**inputs).alphas[0, 0].float().cpu().numpy()
-                else:
-                    tile_alpha = self.model(**inputs).alphas[0, 0].float().cpu().numpy()
-                tile_alpha = tile_alpha[:tile_y2 - tile_y, :tile_x2 - tile_x]
+                pending_tiles.append((image_crop, trimap_crop, tile_x, tile_y, tile_x2, tile_y2, tile_unknown))
+
+        alpha_sum = np.zeros((y2 - y1, x2 - x1), dtype=np.float32)
+        alpha_count = np.zeros((y2 - y1, x2 - x1), dtype=np.uint16)
+        cur_batch = max(1, int(batch_size))
+        cursor = 0
+        while cursor < len(pending_tiles):
+            if is_cancelled_cb and is_cancelled_cb():
+                return None
+            chunk = pending_tiles[cursor:cursor + cur_batch]
+            try:
+                batch_alphas = self._run_tile_batch(chunk)
+            except Exception as exc:
+                if self._is_oom(exc) and cur_batch > 1:
+                    cur_batch = max(1, cur_batch // 2)
+                    if self.device.type == "cuda":
+                        try:
+                            with torch.cuda.device(self.device):
+                                torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+                    self.log(f"显存紧张，ViTMatte 切片批大小自动降为 {cur_batch} 重试...")
+                    continue
+                raise
+
+            for tile_idx, (_, _, tile_x, tile_y, tile_x2, tile_y2, tile_unknown) in enumerate(chunk):
+                tile_alpha = batch_alphas[tile_idx][:tile_y2 - tile_y, :tile_x2 - tile_x]
                 tile_alpha = cv2.resize(
                     np.clip(tile_alpha, 0.0, 1.0),
                     (tile_x2 - tile_x, tile_y2 - tile_y),
@@ -153,6 +185,7 @@ class ViTMatteRefiner:
                 local_x1, local_x2 = tile_x - x1, tile_x2 - x1
                 alpha_sum[local_y1:local_y2, local_x1:local_x2] += tile_alpha * tile_unknown
                 alpha_count[local_y1:local_y2, local_x1:local_x2] += tile_unknown.astype(np.uint16)
+            cursor += len(chunk)
 
         result = (mask_u8 > 127).astype(np.float32)
         alpha = result[y1:y2, x1:x2]

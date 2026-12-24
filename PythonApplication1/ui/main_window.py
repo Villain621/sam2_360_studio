@@ -115,13 +115,15 @@ class MainWindow(QMainWindow):
         self._manager = BatchTaskManager(self)
         self._task_rows = {}
         self._auto_remove_cancelled = set()
+        self._auto_remove_on_finish = set()
         self._auto_previewed_tasks = set()
         self._inspecting_task_id = None
         self._adding_task = False
         self._saved_left_width = 400
         self._sidebar_collapsed = False
         self._general_logs = deque(maxlen=1000)
-        self._shown_logs = None
+        self._shown_log_task_id = None
+        self._shown_log_lines = ()
         self._viewed_task_id = None
         self._closing_tasks = False
         self._settings = QSettings("SAM2 360 Studio", "SAM2 360 Studio")
@@ -1298,10 +1300,16 @@ class MainWindow(QMainWindow):
                 item.setText(0, f"#{task_id} {names[task_id]}")
 
     def _task_status_text(self, status):
-        zh = {"restoring": "还原中", "restored": "已还原", "queued": "排队", "running": "处理中", "cancelling": "停止中",
-              "completed": "完成", "cancelled": "已取消", "failed": "失败"}
-        en = {"restoring": "Restoring", "restored": "Restored", "queued": "Queued", "running": "Running", "cancelling": "Cancelling",
-              "completed": "Done", "cancelled": "Cancelled", "failed": "Failed"}
+        zh = {
+            "restoring": "还原中", "restored": "已还原", "queued": "排队",
+            "preparing": "预备中", "running": "处理中", "cancelling": "停止中",
+            "completed": "完成", "cancelled": "已取消", "failed": "失败",
+        }
+        en = {
+            "restoring": "Restoring", "restored": "Restored", "queued": "Queued",
+            "preparing": "Preparing", "running": "Running", "cancelling": "Cancelling",
+            "completed": "Done", "cancelled": "Cancelled", "failed": "Failed",
+        }
         return (en if self._applied_language == "en" else zh).get(status, status)
 
     def _update_task_row(self, task_id):
@@ -1309,6 +1317,10 @@ class MainWindow(QMainWindow):
         if task is not None and task.status == "cancelled" and task_id in self._auto_remove_cancelled:
             if self._manager.remove(task_id):
                 self._auto_remove_cancelled.discard(task_id)
+                return
+        if task is not None and task.status in TERMINAL and task_id in self._auto_remove_on_finish:
+            if self._manager.remove(task_id):
+                self._auto_remove_on_finish.discard(task_id)
                 return
         item = self._task_rows.get(task_id)
         if task is None or item is None:
@@ -1328,12 +1340,22 @@ class MainWindow(QMainWindow):
             if self._viewed_task_id is None or self._selected_task_id() == task_id:
                 loaded = self._load_task_preview(task)
                 if first_complete and loaded and self.tabs.currentIndex() == 0 and not self._loaded_files:
+                    if self._selected_task_id() != task_id:
+                        self._adding_task = True
+                        try:
+                            self.task_tree.setCurrentItem(item)
+                        finally:
+                            self._adding_task = False
                     self.tabs.setCurrentIndex(2)
+                    self._refresh_selected_task()
+                    return
         if self._selected_task_id() == task_id:
             self._refresh_selected_task()
 
     def _remove_task_row(self, task_id):
         self._auto_previewed_tasks.discard(task_id)
+        self._auto_remove_cancelled.discard(task_id)
+        self._auto_remove_on_finish.discard(task_id)
         was_viewed = self._viewed_task_id == task_id
         if was_viewed:
             self._clear_result_preview()
@@ -1348,7 +1370,8 @@ class MainWindow(QMainWindow):
         self._refresh_selected_task()
 
     def _on_task_selected(self, *_):
-        self._shown_logs = None
+        self._shown_log_task_id = None
+        self._shown_log_lines = ()
         if self._adding_task:
             self._refresh_selected_task()
             return
@@ -1364,6 +1387,8 @@ class MainWindow(QMainWindow):
                 self._show_task_annotation_preview(task)
             elif self._inspecting_task_id is not None:
                 self._clear_loaded_sequence()
+            if self.tabs.currentIndex() in (1, 2):
+                self.tabs.setCurrentIndex(0)
         self._refresh_selected_task()
 
     def _on_task_clicked(self, item, _column):
@@ -1384,16 +1409,28 @@ class MainWindow(QMainWindow):
     def _refresh_selected_log(self):
         task = self._selected_task()
         english = self._applied_language == "en"
+        task_id = task.id if task else None
         if task:
             self.log_drawer_hint.setText(f"Task #{task.id}" if english else f"任务 #{task.id}")
         else:
             self.log_drawer_hint.setText("General" if english else "常规日志")
-        lines = list(task.logs if task else self._general_logs)
-        key = (task.id if task else None, tuple(lines))
-        if self._shown_logs == key:
+        lines = tuple(task.logs if task else self._general_logs)
+        if self._shown_log_task_id == task_id and self._shown_log_lines == lines:
             return
-        self._shown_logs = key
-        self.log_box.setPlainText("\n".join(lines))
+        prev_lines = self._shown_log_lines
+        same_prefix = (
+            self._shown_log_task_id == task_id
+            and bool(prev_lines)
+            and len(lines) > len(prev_lines)
+            and lines[:len(prev_lines)] == prev_lines
+        )
+        self._shown_log_task_id = task_id
+        self._shown_log_lines = lines
+        if same_prefix:
+            for line in lines[len(prev_lines):]:
+                self.log_box.appendPlainText(line)
+        else:
+            self.log_box.setPlainText("\n".join(lines))
         sb = self.log_box.verticalScrollBar()
         sb.setValue(sb.maximum())
 
@@ -1430,9 +1467,9 @@ class MainWindow(QMainWindow):
             btn.setEnabled(False)
             self._set_task_action_style("confirmBtn")
             return
-        if task.status == "running":
+        if task.status in {"running", "preparing"}:
             btn.setText("Cancel Task" if english else "取消任务")
-            btn.setToolTip("Stop the running task and remove it from the queue" if english else "停止当前正在进行的任务并移出队列")
+            btn.setToolTip("Stop the active task and remove it from the queue" if english else "停止当前正在进行的任务并移出队列")
             btn.setEnabled(True)
             self._set_task_action_style("cancelActionBtn")
         elif task.status == "queued":
@@ -1465,20 +1502,26 @@ class MainWindow(QMainWindow):
         task = self._selected_task()
         if not task:
             return
-        if task.status == "running":
+        if task.status in {"running", "preparing"}:
             self._auto_remove_cancelled.add(task.id)
             self._manager.cancel(task.id)
+            if self._manager.remove(task.id):
+                self._auto_remove_cancelled.discard(task.id)
         elif task.status == "queued":
             self._auto_remove_cancelled.add(task.id)
             self._manager.cancel(task.id)
             if self._manager.remove(task.id):
                 self._auto_remove_cancelled.discard(task.id)
         elif task.status in TERMINAL:
-            self._manager.remove(task.id)
+            if not self._manager.remove(task.id):
+                self._auto_remove_on_finish.add(task.id)
         self._refresh_task_action_button()
 
     def _format_device_status(self, english: bool) -> str:
-        raw = self._manager.device_summary()
+        try:
+            return self._manager.device_summary(english)
+        except TypeError:
+            raw = self._manager.device_summary()
         if english:
             return raw
         if raw.startswith("GPU: ") and raw.endswith(" GiB free"):
@@ -1491,11 +1534,25 @@ class MainWindow(QMainWindow):
         return raw
 
     def _refresh_queue_summary(self):
-        running = self._manager.running_count
+        for tid in list(self._auto_remove_on_finish):
+            t = self._manager.tasks.get(tid)
+            if t is None or (t.status in TERMINAL and self._manager.remove(tid)):
+                self._auto_remove_on_finish.discard(tid)
+        preparing = sum(t.status == "preparing" for t in self._manager.tasks.values())
+        running = sum(t.status in {"running", "cancelling"} for t in self._manager.tasks.values())
+        if preparing == 0 and running == 0:
+            running = self._manager.running_count
         restoring = sum(t.status == "restoring" for t in self._manager.tasks.values())
         pending = sum(t.status == "queued" for t in self._manager.tasks.values())
         english = self._applied_language == "en"
-        summary = f"{running} running | {pending} queued" if english else f"运行 {running} | 排队 {pending}"
+        if preparing:
+            summary = (
+                f"{running} running | {preparing} prep | {pending} queued"
+                if english
+                else f"运行 {running} | 预备 {preparing} | 排队 {pending}"
+            )
+        else:
+            summary = f"{running} running | {pending} queued" if english else f"运行 {running} | 排队 {pending}"
         if restoring:
             summary += f" | {restoring} restoring" if english else f" | 还原中 {restoring}"
         self.queue_status_label.setText(summary)
@@ -1507,7 +1564,7 @@ class MainWindow(QMainWindow):
             self.status_dot.style().unpolish(self.status_dot)
             self.status_dot.style().polish(self.status_dot)
         self.task_cancel_all_btn.setEnabled(not self._closing_tasks and any(
-            t.status in {"queued", "running"} for t in self._manager.tasks.values()
+            t.status in {"queued", "preparing", "running"} for t in self._manager.tasks.values()
         ))
         self._refresh_task_action_button()
         if self._closing_tasks and not self._manager.has_active_tasks:
@@ -1531,8 +1588,11 @@ class MainWindow(QMainWindow):
     def _cancel_all_tasks(self):
         if not self._manager.has_active_tasks:
             return
-        if QMessageBox.question(self, "取消全部任务", "停止全部运行和排队中的任务？运行中的任务可能已写入部分图片，原图已备份。") == QMessageBox.StandardButton.Yes:
-            active_ids = [tid for tid, t in self._manager.tasks.items() if t.status in {"queued", "running"}]
+        if QMessageBox.question(self, "取消全部任务", "停止全部运行、预备和排队中的任务？运行中的任务可能已写入部分图片，原图已备份。") == QMessageBox.StandardButton.Yes:
+            active_ids = [
+                tid for tid, t in self._manager.tasks.items()
+                if t.status in {"queued", "preparing", "running"}
+            ]
             self._auto_remove_cancelled.update(active_ids)
             self._manager.cancel_all()
             for task_id in active_ids:
