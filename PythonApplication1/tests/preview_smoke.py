@@ -212,48 +212,4 @@ with tempfile.TemporaryDirectory() as tmp:
     win.deleteLater()
     until(lambda: not QThreadPool.globalInstance().activeThreadCount())
     QTest.qWait(20)
-
-    # Verify default-on optical-flow preview interpolation for 24-frame and 36-frame sequences.
-    from ui.preview_360_widget import interpolation_factor, interpolate_pair
-    import numpy as np
-
-    assert interpolation_factor(24) == 3  # 24 -> 72
-    assert interpolation_factor(36) == 2  # 36 -> 72
-    assert interpolation_factor(30) == 2  # 30 -> 60
-    assert interpolation_factor(48) == 1
-    assert interpolation_factor(72) == 1
-
-    # Verify moving object on white background is accurately positioned by optical flow.
-    a = np.full((120, 120, 3), 255, dtype=np.uint8)
-    b = np.full((120, 120, 3), 255, dtype=np.uint8)
-    a[40:80, 20:50] = (40, 80, 160)
-    b[40:80, 50:80] = (40, 80, 160)
-    mids = interpolate_pair(a, b, factor=3)
-    assert len(mids) == 2
-    # White border remains pure white, and midpoint 1/3 shifts block to ~30..60.
-    assert mids[0].pixelColor(5, 5).red() == 255
-    assert mids[0].pixelColor(45, 60).blue() > 120
-
-    preview_loader.decode_preview = original
-    spin24 = Preview360Widget()
-    spin24.show()
-    spin24.load_sequence(paths[:24], 64)
-    assert spin24._interp_factor == 3 and spin24._virtual_count == 72
-    assert spin24.slider.maximum() == 71
-    until(lambda: not spin24.loader.busy and not spin24.interp_busy and len(spin24._interp_cache) == 48)
-    # Check both regular interpolated frame (v=1) and wrap-around seam interpolated frame (v=71 between 23->0).
-    spin24.slider.setValue(1)
-    assert spin24.canvas._displayed_idx == 1 and spin24.frame_label.text() == "1 / 24"
-    spin24.slider.setValue(71)
-    assert spin24.canvas._displayed_idx == 71 and spin24.frame_label.text() == "24 / 24"
-    assert not spin24.canvas.grab().isNull()
-    spin24.load_sequence(paths[:36], 64)
-    assert spin24._interp_factor == 2 and spin24._virtual_count == 72
-    until(lambda: not spin24.loader.busy and not spin24.interp_busy and len(spin24._interp_cache) == 36)
-    spin24.load_sequence([])
-    assert not spin24._interp_cache and spin24._virtual_count == 0
-    spin24.close()
-    spin24.deleteLater()
-    until(lambda: not QThreadPool.globalInstance().activeThreadCount())
-    QTest.qWait(20)
-    print("PASS: delayed reads, 72 frames, scrub, cache, play, task switch, errors, clear, close, async annotation, and optical-flow interpolation")
+    print("PASS: delayed reads, 72 frames, scrub, cache, play, task switch, errors, clear, close, and async annotation")

@@ -66,7 +66,6 @@ class _Decode(QRunnable):
 class PreviewLoader(QObject):
     """On-demand preview decoder with bounded LRU cache and optional radial prewarm."""
     ready = Signal(int, object, str)
-    cached = Signal(int)
 
     def __init__(self, parent, capacity, offsets, *, prewarm=False, max_workers=1):
         super().__init__(parent)
@@ -178,7 +177,6 @@ class PreviewLoader(QObject):
                     victim = next(i for i in self.cache if i not in wanted)
                     del self.cache[victim]
                     self.orig_sizes.pop(victim, None)
-                self.cached.emit(index)
                 if index == self.current:
                     self.ready.emit(index, pixels, error)
         self._schedule()
