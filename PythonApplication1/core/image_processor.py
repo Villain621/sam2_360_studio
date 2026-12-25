@@ -17,25 +17,32 @@ class GlobalCropTransform:
    target_height: int
    affine_matrix: np.ndarray  # shape (2, 3), float64
 
-def refine_mask_binary(mask_bool: np.ndarray, fill_small_holes: bool = True) -> np.ndarray:
+def refine_mask_binary(
+   mask_bool: np.ndarray,
+   fill_small_holes: bool = True,
+   cutout_mask: Optional[np.ndarray] = None,
+   preserve_components: bool = False,
+) -> np.ndarray:
    """
    清理极小孤立噪点，并可选填补产品内部细小反光孔洞，保持原始锐利轮廓。
+   - 若提供了 cutout_mask（显式镂空反向提取区域），绝不误填该区域内的孔洞。
+   - 多目标模式下 (preserve_components=True) 仅滤除极小像素噪点，不误删较小副目标。
    返回 uint8 二值掩码 (0 或 255)。
    """
    mask_u8 = (mask_bool.astype(np.uint8)) * 255
-   # 去除极小孤立背景噪点（面积小于最大连通域 0.5% 的零散噪点）
+   # 去除极小孤立背景噪点
    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
    if num_labels > 2:
        areas = stats[1:, cv2.CC_STAT_AREA]
        max_area = int(areas.max())
-       min_keep = max(32, int(max_area * 0.005))
+       min_keep = 32 if preserve_components else max(32, int(max_area * 0.005))
        cleaned = np.zeros_like(mask_u8)
        for lbl_id in range(1, num_labels):
            if stats[lbl_id, cv2.CC_STAT_AREA] >= min_keep:
                cleaned[labels == lbl_id] = 255
        mask_u8 = cleaned
    if fill_small_holes:
-       # 仅填补完全封闭在物体内部的小孔洞（例如金属高光误检），保留大镂空结构
+       # 仅填补完全封闭在物体内部的小孔洞（例如金属高光误检），保留大镂空结构与显式镂空区域
        inv = cv2.bitwise_not(mask_u8)
        h, w = inv.shape
        flood = inv.copy()
@@ -44,9 +51,15 @@ def refine_mask_binary(mask_bool: np.ndarray, fill_small_holes: bool = True) -> 
        # flood 中仍为 255 的区域即内部封闭空洞，仅修补极小孔洞 (< 0.2% 图像面积)
        hole_limit = int(h * w * 0.002)
        n_holes, h_labels, h_stats, _ = cv2.connectedComponentsWithStats(flood, connectivity=8)
+       cutout_bool = cutout_mask.astype(bool) if cutout_mask is not None else None
        for hid in range(1, n_holes):
            if h_stats[hid, cv2.CC_STAT_AREA] <= hole_limit:
-               mask_u8[h_labels == hid] = 255
+               hole_region = h_labels == hid
+               if cutout_bool is not None and np.any(cutout_bool & hole_region):
+                   continue
+               mask_u8[hole_region] = 255
+   if cutout_mask is not None:
+       mask_u8[cutout_mask.astype(bool)] = 0
    return mask_u8
 
 def composite_white_background(

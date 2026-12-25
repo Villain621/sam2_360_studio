@@ -102,6 +102,7 @@ class ViTMatteRefiner:
         tile_overlap: int = 128,
         batch_size: int = 1,
         is_cancelled_cb: Optional[Callable[[], bool]] = None,
+        cutout_mask: Optional[np.ndarray] = None,
     ) -> Optional[np.ndarray]:
         height, width = mask_u8.shape[:2]
         ys, xs = np.nonzero(mask_u8 > 127)
@@ -109,6 +110,14 @@ class ViTMatteRefiner:
             return np.zeros((height, width), dtype=np.uint8)
 
         trimap = self._make_trimap(mask_u8, dilation_radius, erosion_radius)
+        if cutout_mask is not None and np.any(cutout_mask):
+            cut_u8 = (cutout_mask.astype(np.uint8)) * 255
+            inner_r = max(1, min(int(erosion_radius), 4))
+            inner_kernel = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (inner_r * 2 + 1, inner_r * 2 + 1)
+            )
+            definite_hole = cv2.erode(cut_u8, inner_kernel) > 127
+            trimap[definite_hole] = 0
         unknown = trimap == 128
         unknown_y, unknown_x = np.nonzero(unknown)
         if unknown_x.size == 0:

@@ -305,6 +305,143 @@ class ClosedLoopTrackerTests(unittest.TestCase):
             self.assertEqual(pred_single.passes, [(0, False)])
             self.assertEqual(list(masks_single.keys()), [0])
 
+    def test_multi_object_foreground_union_and_dummy_logit_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = []
+            for i in range(6):
+                p = root / f"{i}.png"
+                Image.new("RGB", (64, 64), (i * 30, 20, 20)).save(p)
+                paths.append(p)
+
+            class _MultiObjPredictor(_FakePredictor):
+                def __init__(self):
+                    super().__init__(None, None)
+                    self.obj_prompts = []
+
+                def add_new_points_or_box(
+                    self, inference_state, frame_idx, obj_id, points=None, labels=None, box=None, clear_old_points=True
+                ):
+                    self.obj_prompts.append((frame_idx, obj_id, points, labels, box))
+
+                def propagate_in_video(self, inference_state, start_frame_idx, reverse=False):
+                    self.passes.append((start_frame_idx, reverse))
+                    n = inference_state["n"]
+                    indices = range(start_frame_idx, -1, -1) if reverse else range(start_frame_idx, n)
+                    for idx in indices:
+                        h, w = self.stream_pixels[idx].shape[:2]
+                        # obj_id=1 occupies left strip x < 20 on all frames
+                        l1 = np.full((h, w), -5.0, dtype=np.float32)
+                        l1[:, :20] = 5.0
+                        # obj_id=2 is prompted only at stream_idx=3:
+                        # SAM 2 forward pass emits dummy -1024 logits for idx < 3; reverse covers idx <= 3 cleanly.
+                        if not reverse and idx < 3:
+                            l2 = np.full((h, w), -1024.0, dtype=np.float32)
+                        else:
+                            l2 = np.full((h, w), -5.0, dtype=np.float32)
+                            l2[:, 44:] = 5.0
+                        yield idx, [1, 2], [_FakeLogitTensor(l1), _FakeLogitTensor(l2)]
+
+            tracker = sam2_tracker.SAM2SequenceTracker(device=sam2_tracker.torch.device("cpu"))
+            pred = _MultiObjPredictor()
+            tracker.predictor = pred
+            tracker.load_model = lambda cfg: None
+
+            cfg = ProcessConfig(
+                input_dir=str(root),
+                object_prompts={
+                    1: {0: KeyframePrompt(box=(0.0, 0.0, 20.0, 64.0))},
+                    2: {3: KeyframePrompt(box=(44.0, 0.0, 64.0, 64.0))},
+                },
+                object_roles={1: "foreground", 2: "foreground"},
+                enable_bidirectional=True,
+                infer_max_size=64,
+            )
+            masks = tracker.track_sequence(paths, cfg)
+            self.assertEqual(sorted(masks.keys()), [0, 1, 2, 3, 4, 5])
+            # obj_id=1 closed-loop wraps at 0 and 6; obj_id=2 only registered at stream_idx=3.
+            self.assertEqual([(f, o) for f, o, *_ in pred.obj_prompts], [(0, 1), (6, 1), (3, 2)])
+            for i in range(6):
+                # Both left (obj 1) and right (obj 2) objects present on every frame despite -1024 forward dummy logits!
+                self.assertTrue(bool(masks[i][32, 10]), f"frame {i} missing obj 1")
+                self.assertTrue(bool(masks[i][32, 54]), f"frame {i} missing obj 2")
+                self.assertFalse(bool(masks[i][32, 32]), f"frame {i} center should stay background")
+
+    def test_interior_cutout_reverse_extraction_and_cutout_masks_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = []
+            for i in range(4):
+                p = root / f"{i}.png"
+                Image.new("RGB", (64, 64), (50, 50, 50)).save(p)
+                paths.append(p)
+
+            class _CutoutPredictor(_FakePredictor):
+                def __init__(self):
+                    super().__init__(None, None)
+
+                def add_new_points_or_box(
+                    self, inference_state, frame_idx, obj_id, points=None, labels=None, box=None, clear_old_points=True
+                ):
+                    self.prompts.append((frame_idx, obj_id))
+
+                def propagate_in_video(self, inference_state, start_frame_idx, reverse=False):
+                    n = inference_state["n"]
+                    indices = range(start_frame_idx, -1, -1) if reverse else range(start_frame_idx, n)
+                    for idx in indices:
+                        h, w = self.stream_pixels[idx].shape[:2]
+                        fg = np.full((h, w), -5.0, dtype=np.float32)
+                        fg[8:56, 8:56] = 5.0
+                        cutout = np.full((h, w), -6.0, dtype=np.float32)
+                        cutout[24:40, 24:40] = 6.0
+                        yield idx, [1, 2], [_FakeLogitTensor(fg), _FakeLogitTensor(cutout)]
+
+            tracker = sam2_tracker.SAM2SequenceTracker(device=sam2_tracker.torch.device("cpu"))
+            tracker.predictor = _CutoutPredictor()
+            tracker.load_model = lambda cfg: None
+
+            cfg = ProcessConfig(
+                input_dir=str(root),
+                object_prompts={
+                    1: {0: KeyframePrompt(box=(8.0, 8.0, 56.0, 56.0))},
+                    2: {0: KeyframePrompt(box=(24.0, 24.0, 40.0, 40.0))},
+                },
+                object_roles={1: "foreground", 2: "cutout"},
+                enable_bidirectional=True,
+                infer_max_size=64,
+            )
+            cutout_out = {}
+            masks = tracker.track_sequence(paths, cfg, cutout_masks_out=cutout_out)
+            self.assertEqual(sorted(masks.keys()), [0, 1, 2, 3])
+            self.assertEqual(sorted(cutout_out.keys()), [0, 1, 2, 3])
+            for i in range(4):
+                self.assertTrue(bool(masks[i][14, 14]))      # product ring kept
+                self.assertFalse(bool(masks[i][32, 32]))     # interior cutout subtracted
+                self.assertFalse(bool(masks[i][2, 2]))       # outer background remains False
+                self.assertTrue(bool(cutout_out[i][32, 32])) # cutout mask reported downstream
+                self.assertFalse(bool(cutout_out[i][14, 14]))
+
+    def test_resolved_object_prompts_legacy_and_multi(self):
+        legacy = ProcessConfig(
+            input_dir=".",
+            keyframe_prompts={0: KeyframePrompt(points=[(10.0, 10.0)], labels=[1])},
+        )
+        objs, roles = legacy.resolved_object_prompts(total_frames=4)
+        self.assertEqual(list(objs.keys()), [1])
+        self.assertEqual(roles, {1: "foreground"})
+
+        multi = ProcessConfig(
+            input_dir=".",
+            object_prompts={
+                1: {0: KeyframePrompt(box=(1.0, 1.0, 10.0, 10.0))},
+                2: {2: KeyframePrompt(points=[(5.0, 5.0)], labels=[1])},
+            },
+            object_roles={1: "foreground", 2: "cutout"},
+        )
+        objs2, roles2 = multi.resolved_object_prompts(total_frames=4)
+        self.assertEqual(sorted(objs2.keys()), [1, 2])
+        self.assertEqual(roles2, {1: "foreground", 2: "cutout"})
+
 
 if __name__ == "__main__":
     unittest.main()

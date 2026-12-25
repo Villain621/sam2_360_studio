@@ -63,10 +63,28 @@ class PromptCanvasWidget(QWidget):
         self.labels: List[int] = []
         self.box: Optional[Tuple[float, float, float, float]] = None  # (x1, y1, x2, y2)
 
+        self._active_role: str = "foreground"
+        self._active_label: str = ""
+        self._active_color: QColor = QColor("#38bdf8")
+        self._overlay_objects: List[Tuple[str, str, str, KeyframePrompt]] = []
+
         # 框选拖拽状态（画布坐标）
         self._dragging_box = False
         self._drag_start = QPoint()
         self._drag_curr = QPoint()
+
+    def set_active_target(
+        self,
+        label: str,
+        role: str,
+        color_hex: str,
+        overlays: Optional[List[Tuple[str, str, str, KeyframePrompt]]] = None,
+    ) -> None:
+        self._active_label = label
+        self._active_role = "cutout" if role == "cutout" else "foreground"
+        self._active_color = QColor(color_hex)
+        self._overlay_objects = list(overlays) if overlays else []
+        self.update()
 
     @property
     def zoom(self) -> float:
@@ -463,19 +481,83 @@ class PromptCanvasWidget(QWidget):
             painter.drawText(QRect(12, 12, 92, 26), Qt.AlignCenter, badge_text)
             return
 
-        # 1. 绘制已确定的 Bounding Box
+        def _draw_tag(anchor_rect: QRect, text: str, bg: QColor):
+            if not text:
+                return
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(text) + 12
+            th = 20
+            tx = max(self._draw_rect.left(), min(anchor_rect.left(), self._draw_rect.right() - tw))
+            ty = anchor_rect.top() - th - 2
+            if ty < self._draw_rect.top():
+                ty = anchor_rect.top() + 2
+            tag_rect = QRect(tx, ty, tw, th)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(bg)
+            painter.drawRoundedRect(tag_rect, 4, 4)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(tag_rect, Qt.AlignCenter, text)
+
+        # 0. 绘制同帧其他非当前目标的柔和参考轮廓
+        for ov_label, ov_role, ov_hex, ov_kp in self._overlay_objects:
+            ov_color = QColor(ov_hex)
+            pen_color = QColor(ov_color)
+            pen_color.setAlpha(155)
+            fill_color = QColor(ov_color)
+            fill_color.setAlpha(24 if ov_role == "cutout" else 18)
+            if ov_kp.box is not None:
+                x1, y1, x2, y2 = ov_kp.box
+                b_rect = QRect(
+                    self._image_to_widget(x1, y1, self._draw_rect),
+                    self._image_to_widget(x2, y2, self._draw_rect),
+                ).normalized()
+                style = Qt.DashLine if ov_role == "cutout" else Qt.SolidLine
+                painter.setPen(QPen(pen_color, 1.5, style))
+                if ov_role == "cutout":
+                    painter.setBrush(QColor(ov_color.red(), ov_color.green(), ov_color.blue(), 36))
+                    painter.drawRect(b_rect)
+                else:
+                    painter.setBrush(fill_color)
+                    painter.drawRect(b_rect)
+                tag_bg = QColor(ov_color)
+                tag_bg.setAlpha(175)
+                _draw_tag(b_rect, ov_label, tag_bg)
+            for (ix, iy), lbl in zip(ov_kp.points, ov_kp.labels):
+                pt = self._image_to_widget(ix, iy, self._draw_rect)
+                dot = QColor("#22c55e") if lbl == 1 else QColor("#ef4444")
+                dot.setAlpha(150)
+                ring = QColor(ov_color)
+                ring.setAlpha(180)
+                painter.setPen(QPen(ring, 1.5))
+                painter.setBrush(dot)
+                painter.drawEllipse(pt, 5, 5)
+
+        active_color = self._active_color
+        is_cutout = self._active_role == "cutout"
+
+        # 1. 绘制当前目标已确定的 Bounding Box
         if self.box is not None and not self._dragging_box:
             x1, y1, x2, y2 = self.box
             p1 = self._image_to_widget(x1, y1, self._draw_rect)
             p2 = self._image_to_widget(x2, y2, self._draw_rect)
             box_rect = QRect(p1, p2).normalized()
 
-            painter.setPen(QPen(QColor("#38bdf8"), 2, Qt.SolidLine))
-            painter.setBrush(QColor(56, 189, 248, 35))
+            pen_style = Qt.DashLine if is_cutout else Qt.SolidLine
+            painter.setPen(QPen(active_color, 2.2, pen_style))
+            fill = QColor(active_color)
+            fill.setAlpha(42 if is_cutout else 35)
+            painter.setBrush(fill)
             painter.drawRect(box_rect)
+            if is_cutout:
+                from PySide6.QtGui import QBrush
+                hatch = QColor(active_color)
+                hatch.setAlpha(95)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(hatch, Qt.BrushStyle.BDiagPattern))
+                painter.drawRect(box_rect)
 
             # 四角高亮小方块
-            painter.setBrush(QColor("#38bdf8"))
+            painter.setBrush(active_color)
             painter.setPen(Qt.NoPen)
             for corner in (
                 box_rect.topLeft(),
@@ -485,18 +567,27 @@ class PromptCanvasWidget(QWidget):
             ):
                 painter.drawRect(corner.x() - 4, corner.y() - 4, 8, 8)
 
+            if self._overlay_objects or is_cutout or self._active_label:
+                tag_bg = QColor(active_color)
+                tag_bg.setAlpha(225)
+                _draw_tag(box_rect, self._active_label, tag_bg)
+
         # 2. 绘制正在拖拽中的临时虚线框
         if self._dragging_box:
             drag_rect = QRect(self._drag_start, self._drag_curr).normalized()
-            painter.setPen(QPen(QColor("#facc15"), 2, Qt.DashLine))
-            painter.setBrush(QColor(250, 204, 21, 30))
+            drag_color = active_color if is_cutout else QColor("#facc15")
+            painter.setPen(QPen(drag_color, 2, Qt.DashLine))
+            drag_fill = QColor(drag_color)
+            drag_fill.setAlpha(35)
+            painter.setBrush(drag_fill)
             painter.drawRect(drag_rect)
 
-        # 3. 绘制正/负样本点
+        # 3. 绘制当前目标的正/负样本点
         for (ix, iy), lbl in zip(self.points, self.labels):
             pt = self._image_to_widget(ix, iy, self._draw_rect)
             color = QColor("#22c55e") if lbl == 1 else QColor("#ef4444")
-            painter.setPen(QPen(QColor("#ffffff"), 2))
+            ring = active_color if is_cutout else QColor("#ffffff")
+            painter.setPen(QPen(ring, 2.2))
             painter.setBrush(color)
             painter.drawEllipse(pt, 6, 6)
 

@@ -260,12 +260,14 @@ class BatchProcessWorker(QThread):
                     pct = 20 + int(ratio * 45)
                 self.progress_signal.emit(pct, f"{stage_name} ({cur}/{tot})")
 
+            cutout_masks: Dict[int, np.ndarray] = {}
             raw_masks: Dict[int, np.ndarray] = self.tracker.track_sequence(
                 image_paths=image_paths,
                 config=self.config,
                 stage_progress_cb=_on_track_progress,
                 is_cancelled_cb=lambda: self._cancelled,
                 prepared=prepared.stream,
+                cutout_masks_out=cutout_masks,
             )
             prepared = None  # stream 已由 track_sequence 接管并清理
 
@@ -281,6 +283,8 @@ class BatchProcessWorker(QThread):
 
             # 3. Stage 2B: 掩码微清理与全局边界框计算 (进度占比: 65% -> 72%)
             self.progress_signal.emit(66, "正在优化掩码并计算全局边界框...")
+            _, resolved_roles = self.config.resolved_object_prompts(total_frames=total)
+            preserve_components = sum(1 for role in resolved_roles.values() if role != "cutout") > 1
             refined_masks: Dict[int, np.ndarray] = {}
             for idx in range(total):
                 if self._cancelled:
@@ -290,7 +294,10 @@ class BatchProcessWorker(QThread):
                 if idx not in raw_masks:
                     raise RuntimeError(f"第 {idx + 1} 帧 ({image_paths[idx].name}) 缺失追踪掩码。")
                 refined_masks[idx] = refine_mask_binary(
-                    raw_masks[idx], fill_small_holes=self.config.fill_small_holes
+                    raw_masks[idx],
+                    fill_small_holes=self.config.fill_small_holes,
+                    cutout_mask=cutout_masks.get(idx),
+                    preserve_components=preserve_components,
                 )
             del raw_masks
 
@@ -436,6 +443,7 @@ class BatchProcessWorker(QThread):
 
                     _, idx, img_path, rgb = packet
                     mask_u8 = refined_masks.pop(idx)
+                    cutout_mask = cutout_masks.pop(idx, None)
                     alpha = None
                     if matte_available:
                         try:
@@ -449,6 +457,7 @@ class BatchProcessWorker(QThread):
                                 tile_overlap=self.config.vitmatte_tile_overlap,
                                 batch_size=self.profile.vitmatte_batch_size,
                                 is_cancelled_cb=lambda: self._cancelled,
+                                cutout_mask=cutout_mask,
                             )
                             if self._cancelled:
                                 break

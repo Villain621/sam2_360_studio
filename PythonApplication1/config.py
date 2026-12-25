@@ -49,8 +49,12 @@ class ProcessConfig:
     local_checkpoint: str = ""          # 若填写本地 .pt 路径则优先加载本地权重
     local_model_cfg: str = ""           # 本地权重对应的 yaml 路径
 
-    # 多关键帧提示字典：{frame_idx: KeyframePrompt}
+    # 多关键帧提示字典（单目标兼容字段）：{frame_idx: KeyframePrompt}
     keyframe_prompts: Dict[int, KeyframePrompt] = field(default_factory=dict)
+    # 多目标与镂空反向提取提示：{obj_id: {frame_idx: KeyframePrompt}}
+    object_prompts: Dict[int, Dict[int, KeyframePrompt]] = field(default_factory=dict)
+    # 目标角色映射：{obj_id: "foreground" | "cutout"}
+    object_roles: Dict[int, str] = field(default_factory=dict)
     enable_bidirectional: bool = True   # 启用正向 + 反向双向传播与 Logits 融合
 
     # 推理显存与尺寸控制
@@ -78,3 +82,28 @@ class ProcessConfig:
     margin_ratio: float = 0.08          # 四周留白比例（0.08 = 8%）
     jpeg_quality: int = 96              # 若原图为 JPG 时的保存质量
     backup_template: str = DEFAULT_BACKUP_TEMPLATE
+
+    def resolved_object_prompts(
+        self, total_frames: Optional[int] = None
+    ) -> Tuple[Dict[int, Dict[int, KeyframePrompt]], Dict[int, str]]:
+        """返回规范化的 {obj_id: {frame_idx: KeyframePrompt}} 与 {obj_id: role}，兼容旧版单目标 keyframe_prompts。"""
+        raw_objs = self.object_prompts
+        raw_roles = dict(self.object_roles)
+        if not raw_objs and self.keyframe_prompts:
+            raw_objs = {1: self.keyframe_prompts}
+            raw_roles.setdefault(1, "foreground")
+
+        cleaned_objs: Dict[int, Dict[int, KeyframePrompt]] = {}
+        cleaned_roles: Dict[int, str] = {}
+        for obj_id in sorted(raw_objs.keys()):
+            frame_map = raw_objs[obj_id] or {}
+            valid_frames = {
+                idx: kp
+                for idx, kp in frame_map.items()
+                if (total_frames is None or 0 <= idx < total_frames) and not kp.is_empty()
+            }
+            if valid_frames:
+                cleaned_objs[int(obj_id)] = valid_frames
+                role = raw_roles.get(obj_id, "foreground")
+                cleaned_roles[int(obj_id)] = "cutout" if role == "cutout" else "foreground"
+        return cleaned_objs, cleaned_roles

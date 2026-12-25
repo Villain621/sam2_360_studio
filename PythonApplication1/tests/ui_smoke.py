@@ -346,5 +346,52 @@ with tempfile.TemporaryDirectory() as tmp:
     assert w._keyframe_prompts[0].box == (4.0, 4.0, 60.0, 50.0)
     assert len(w.prompt_canvas.points) == 1 and w.start_btn.isEnabled()
 
+    # Multi-object foreground + interior cutout workflow, submit guard, read-only inspect, and Restore & Re-annotate.
+    w.clear_all_btn.click(); app.processEvents()
+    assert w.target_combo.count() == 1 and not w.remove_target_btn.isEnabled()
+    # Cutout-only prompts must NOT unlock submission (needs at least one foreground target).
+    w.add_cutout_btn.click(); app.processEvents()
+    assert w.target_combo.count() == 2 and w.remove_target_btn.isEnabled()
+    w.frame_dial.setCurrentIndex(0); app.processEvents()
+    w.prompt_canvas.set_prompt(KeyframePrompt(box=(25.0, 20.0, 45.0, 40.0)))
+    assert not w.start_btn.isEnabled()
+    # Add a second foreground target and annotate FG 1 (frame 0 box) + FG 2 (frame 1 point).
+    w.add_fg_btn.click(); app.processEvents()
+    assert w.target_combo.count() == 3
+    w.frame_dial.setCurrentIndex(1); app.processEvents()
+    w.prompt_canvas.set_prompt(KeyframePrompt(points=[(70.0, 55.0)], labels=[1]))
+    assert w.start_btn.isEnabled()
+    # Switch back to FG 1 and add box on frame 0; canvas must paint overlays cleanly.
+    w.target_combo.setCurrentIndex(0); app.processEvents()
+    w.frame_dial.setCurrentIndex(0); app.processEvents()
+    w.prompt_canvas.set_prompt(KeyframePrompt(box=(8.0, 8.0, 88.0, 72.0)))
+    assert len(w.prompt_canvas._overlay_objects) == 1  # cutout overlay on frame 0
+    assert not w.grab().isNull()
+    w._submit_task(); app.processEvents()
+    tid_mo = w._selected_task_id()
+    tmo = w._manager.tasks[tid_mo]
+    assert len(tmo.config.object_prompts) == 3
+    assert sum(1 for r in tmo.config.object_roles.values() if r == "foreground") == 2
+    assert sum(1 for r in tmo.config.object_roles.values() if r == "cutout") == 1
+    # Read-only inspection of running multi-object task shows all 3 targets and disables target mutations.
+    tmo.status = "running"
+    w.task_tree.setCurrentItem(w._task_rows[tid_mo])
+    w._on_task_clicked(w._task_rows[tid_mo], 0); app.processEvents()
+    assert w._inspecting_task_id == tid_mo and w.prompt_canvas._read_only
+    assert w.target_combo.count() == 3
+    assert not w.add_fg_btn.isEnabled() and not w.add_cutout_btn.isEnabled() and not w.remove_target_btn.isEnabled()
+    # Complete and Restore & Re-annotate -> brings back all 2 foreground + 1 cutout targets intact!
+    tmo.status = "completed"; tmo.progress = 100
+    tmo.backup_dir = str(backup_dir); tmo.processed_paths = [str(folder/f"{i}.png") for i in range(2)]
+    w._manager.can_restore = lambda task_id: task_id == tid_mo and w._manager.tasks[task_id].status == "completed"
+    w._manager.task_changed.emit(tid_mo); app.processEvents()
+    assert w.tabs.currentIndex() == 2 and w.task_reannotate_btn.isEnabled()
+    w.task_reannotate_btn.click(); app.processEvents()
+    assert w.tabs.currentIndex() == 0 and tid_mo not in w._task_rows
+    assert len(w._object_prompts) == 3
+    assert sum(1 for r in w._object_roles.values() if r == "foreground") == 2
+    assert sum(1 for r in w._object_roles.values() if r == "cutout") == 1
+    assert w.frame_dial._marks == {0, 1} and w.start_btn.isEnabled()
+
     w.close()
-    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, task-click, pipeline-queue, icons, Product-template, drag-drop, shortcuts, re-annotate, and footer tests passed.")
+    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, task-click, pipeline-queue, icons, Product-template, drag-drop, shortcuts, re-annotate, multi-object/cutout, and footer tests passed.")

@@ -228,6 +228,68 @@ class ViTMattePipelineTests(unittest.TestCase):
         if _VITMATTE.torch is not None and not hasattr(_VITMATTE.torch, "__file__"):
             self.assertGreater(len(_EMPTY_CACHE_CALLS), before)
 
+    def test_cutout_mask_anchors_vitmatte_trimap_to_definite_background(self):
+        rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+        mask = np.zeros((256, 256), dtype=np.uint8)
+        mask[32:224, 32:224] = 255
+        cutout = np.zeros((256, 256), dtype=bool)
+        cutout[96:160, 96:160] = True
+        mask[cutout] = 0
+
+        refiner = _VITMATTE.ViTMatteRefiner(model_id="fake-vitmatte", device=_DEVICE_CLS("cpu"))
+        refiner.processor = _FakeViTMatteProcessor()
+        refiner.model = _FakeViTMatteModel()
+        # Use large dilation_radius so without cutout anchoring, the entire hole would become unknown (128 -> ~0.5).
+        alpha_with_cutout = refiner.refine(
+            rgb, mask, dilation_radius=36, erosion_radius=4, tile_size=256, tile_overlap=32, batch_size=1, cutout_mask=cutout
+        )
+        alpha_without_cutout = refiner.refine(
+            rgb, mask, dilation_radius=36, erosion_radius=4, tile_size=256, tile_overlap=32, batch_size=1, cutout_mask=None
+        )
+        self.assertIsNotNone(alpha_with_cutout)
+        self.assertIsNotNone(alpha_without_cutout)
+        # Center of the interior cutout must be anchored to definite background 0.0 when cutout_mask is passed.
+        self.assertLess(float(alpha_with_cutout[128, 128]), 0.01)
+        # Without cutout_mask, large dilate turns the hole center into unknown (~0.5).
+        self.assertGreater(float(alpha_without_cutout[128, 128]), 0.4)
+
+    def test_refine_mask_binary_preserves_cutout_holes_and_secondary_components(self):
+        from core.image_processor import refine_mask_binary
+
+        mask = np.zeros((200, 200), dtype=bool)
+        # Primary object: 160x160 = 25600 px
+        mask[20:180, 20:180] = True
+        # Explicit tiny cutout hole: 6x6 = 36 px (< 0.2% of 25600 -> normally filled!)
+        cutout = np.zeros((200, 200), dtype=bool)
+        cutout[80:86, 80:86] = True
+        mask[cutout] = False
+        # Unmarked tiny glare pinhole: 4x4 = 16 px -> should still be filled!
+        mask[120:124, 120:124] = False
+        # Secondary small foreground part: 10x10 = 100 px (< 0.5% of 25600 -> dropped unless preserve_components=True)
+        mask[4:14, 4:14] = True
+
+        refined_multi = refine_mask_binary(
+            mask,
+            fill_small_holes=True,
+            cutout_mask=cutout,
+            preserve_components=True,
+        )
+        # Explicit cutout stays 0; glare pinhole is filled; secondary part is kept.
+        self.assertEqual(int(refined_multi[83, 83]), 0)
+        self.assertEqual(int(refined_multi[122, 122]), 255)
+        self.assertEqual(int(refined_multi[9, 9]), 255)
+
+        refined_single = refine_mask_binary(
+            mask,
+            fill_small_holes=True,
+            cutout_mask=None,
+            preserve_components=False,
+        )
+        # Legacy single-object mode fills unmarked small holes and drops tiny detached noise.
+        self.assertEqual(int(refined_single[83, 83]), 255)
+        self.assertEqual(int(refined_single[122, 122]), 255)
+        self.assertEqual(int(refined_single[9, 9]), 0)
+
 
 class SAM2PrepareHandoffTests(unittest.TestCase):
     def test_prepare_stream_handoff_and_cleanup_on_cancel(self):

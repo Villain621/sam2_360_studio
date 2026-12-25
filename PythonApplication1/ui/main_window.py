@@ -124,7 +124,11 @@ class MainWindow(QMainWindow):
         self.resize(1340, 880)
 
         self._image_paths: List[Path] = []
-        self._keyframe_prompts: Dict[int, KeyframePrompt] = {}
+        self._object_prompts: Dict[int, Dict[int, KeyframePrompt]] = {1: {}}
+        self._object_roles: Dict[int, str] = {1: "foreground"}
+        self._active_obj_id: int = 1
+        self._next_obj_id: int = 2
+        self._keyframe_prompts: Dict[int, KeyframePrompt] = self._object_prompts[1]
         self._loaded_files = ()
         self._manager = BatchTaskManager(self)
         self._task_rows = {}
@@ -170,6 +174,7 @@ class MainWindow(QMainWindow):
             self.settings_dialog.theme_combo
         ).setText("界面主题:")
         self._restore_preferences()
+        self._refresh_target_controls()
         self._refresh_summary_label()
         self._refresh_queue_summary()
         self._refresh_selected_log()
@@ -433,6 +438,12 @@ class MainWindow(QMainWindow):
 
         dynamic_widgets = {
             self.annotated_summary_label,
+            self.target_label,
+            self.target_combo,
+            self.add_fg_btn,
+            self.add_cutout_btn,
+            self.remove_target_btn,
+            self.target_role_hint,
             self.queue_status_label,
             self.device_status_label,
             self.log_btn,
@@ -888,6 +899,34 @@ class MainWindow(QMainWindow):
         tool_bar.addLayout(zoom_group)
         pt_layout.addLayout(tool_bar)
 
+        # 多目标与内部镂空反向提取控制条
+        target_bar = QHBoxLayout()
+        target_bar.setSpacing(6)
+        self.target_label = QLabel("当前目标:")
+        self.target_label.setObjectName("mutedText")
+        self.target_combo = QComboBox()
+        self.target_combo.setMinimumWidth(124)
+        self.target_combo.setMinimumHeight(28)
+        self.target_combo.currentIndexChanged.connect(self._on_active_target_changed)
+        self.add_fg_btn = MotionButton("+ 前景")
+        self.add_fg_btn.setMinimumHeight(28)
+        self.add_fg_btn.clicked.connect(lambda: self._add_prompt_object("foreground"))
+        self.add_cutout_btn = MotionButton("+ 镂空")
+        self.add_cutout_btn.setMinimumHeight(28)
+        self.add_cutout_btn.clicked.connect(lambda: self._add_prompt_object("cutout"))
+        self.remove_target_btn = MotionButton("移除")
+        self.remove_target_btn.setMinimumHeight(28)
+        self.remove_target_btn.clicked.connect(self._remove_active_prompt_object)
+        self.target_role_hint = QLabel("")
+        self.target_role_hint.setObjectName("mutedText")
+        target_bar.addWidget(self.target_label)
+        target_bar.addWidget(self.target_combo)
+        target_bar.addWidget(self.add_fg_btn)
+        target_bar.addWidget(self.add_cutout_btn)
+        target_bar.addWidget(self.remove_target_btn)
+        target_bar.addWidget(self.target_role_hint, 1)
+        pt_layout.addLayout(target_bar)
+
         self.prompt_canvas = PromptCanvasWidget()
         self.prompt_canvas.prompts_changed.connect(self._on_prompts_changed)
         self.prompt_canvas.zoom_changed.connect(self._on_zoom_changed)
@@ -1169,13 +1208,207 @@ class MainWindow(QMainWindow):
         selected_model = self.model_combo.itemData(index)
         self._append_log(f"已选择 SAM 2 模型: {selected_model}")
 
+    _FG_COLORS = ("#38bdf8", "#34d399", "#a78bfa", "#fbbf24", "#60a5fa")
+    _CUTOUT_COLORS = ("#fb7185", "#f97316", "#e879f9")
+
+    def _sync_primary_alias(self) -> None:
+        fg_ids = [oid for oid in sorted(self._object_prompts) if self._object_roles.get(oid) != "cutout"]
+        primary_id = fg_ids[0] if fg_ids else next(iter(sorted(self._object_prompts)))
+        self._keyframe_prompts = self._object_prompts[primary_id]
+
+    def _target_color(self, obj_id: int) -> str:
+        role = self._object_roles.get(obj_id, "foreground")
+        same_role = [oid for oid in sorted(self._object_prompts) if self._object_roles.get(oid, "foreground") == role]
+        pos = same_role.index(obj_id) if obj_id in same_role else 0
+        palette = self._CUTOUT_COLORS if role == "cutout" else self._FG_COLORS
+        return palette[pos % len(palette)]
+
+    def _target_label(self, obj_id: int) -> str:
+        english = self._applied_language == "en"
+        role = self._object_roles.get(obj_id, "foreground")
+        same_role = [oid for oid in sorted(self._object_prompts) if self._object_roles.get(oid, "foreground") == role]
+        ordinal = (same_role.index(obj_id) + 1) if obj_id in same_role else obj_id
+        if role == "cutout":
+            return f"Cutout {ordinal}" if english else f"镂空 {ordinal}"
+        return f"FG {ordinal}" if english else f"前景 {ordinal}"
+
+    def _all_marked_frames(self):
+        return {f_idx for fmap in self._object_prompts.values() for f_idx in fmap.keys()}
+
+    def _reset_prompt_objects(self) -> None:
+        self._object_prompts = {1: {}}
+        self._object_roles = {1: "foreground"}
+        self._active_obj_id = 1
+        self._next_obj_id = 2
+        self._sync_primary_alias()
+        self._refresh_target_controls()
+
+    def _load_prompt_objects(
+        self,
+        obj_prompts: Dict[int, Dict[int, KeyframePrompt]],
+        obj_roles: Dict[int, str],
+        max_frames: int,
+    ) -> None:
+        loaded_prompts: Dict[int, Dict[int, KeyframePrompt]] = {}
+        loaded_roles: Dict[int, str] = {}
+        for oid in sorted(obj_prompts.keys()):
+            fmap = {
+                idx: kp.clone()
+                for idx, kp in obj_prompts[oid].items()
+                if 0 <= idx < max_frames and not kp.is_empty()
+            }
+            if fmap:
+                loaded_prompts[int(oid)] = fmap
+                loaded_roles[int(oid)] = "cutout" if obj_roles.get(oid) == "cutout" else "foreground"
+        if not any(r != "cutout" for r in loaded_roles.values()):
+            fallback_id = 1 if 1 not in loaded_prompts else (max(loaded_prompts) + 1)
+            loaded_prompts[fallback_id] = {}
+            loaded_roles[fallback_id] = "foreground"
+        self._object_prompts = loaded_prompts
+        self._object_roles = loaded_roles
+        fg_ids = [oid for oid in sorted(self._object_prompts) if self._object_roles.get(oid) != "cutout"]
+        self._active_obj_id = fg_ids[0] if fg_ids else sorted(self._object_prompts)[0]
+        self._next_obj_id = max(self._object_prompts) + 1
+        self._sync_primary_alias()
+        self._refresh_target_controls()
+
+    def _refresh_target_controls(self) -> None:
+        if not hasattr(self, "target_combo"):
+            return
+        english = self._applied_language == "en"
+        self.target_label.setText("Target:" if english else "当前目标:")
+        self.add_fg_btn.setText("+ FG" if english else "+ 前景")
+        self.add_fg_btn.setToolTip(
+            "Add another foreground target for multi-part products"
+            if english
+            else "新增一个前景目标（适用于多部件/组合产品）"
+        )
+        self.add_cutout_btn.setText("+ Cutout" if english else "+ 镂空")
+        self.add_cutout_btn.setToolTip(
+            "Add an interior cutout target to track and subtract a hole"
+            if english
+            else "新增一个内部镂空目标（反向提取并扣除内部孔洞）"
+        )
+        self.remove_target_btn.setText("Remove" if english else "移除")
+        self.remove_target_btn.setToolTip(
+            "Remove the selected target" if english else "移除当前选中的目标"
+        )
+
+        self.target_combo.blockSignals(True)
+        self.target_combo.clear()
+        for oid in sorted(self._object_prompts.keys()):
+            role = self._object_roles.get(oid, "foreground")
+            prefix = "◯ " if role == "cutout" else "● "
+            label = self._target_label(oid)
+            cnt = len(self._object_prompts[oid])
+            suffix = (f" ({cnt})" if cnt else "")
+            self.target_combo.addItem(f"{prefix}{label}{suffix}", oid)
+        sel_idx = max(0, self.target_combo.findData(self._active_obj_id))
+        self.target_combo.setCurrentIndex(sel_idx)
+        self.target_combo.blockSignals(False)
+
+        editable = not self.prompt_canvas._read_only
+        fg_count = sum(1 for r in self._object_roles.values() if r != "cutout")
+        active_role = self._object_roles.get(self._active_obj_id, "foreground")
+        can_remove = editable and (active_role == "cutout" or fg_count > 1)
+        self.add_fg_btn.setEnabled(editable)
+        self.add_cutout_btn.setEnabled(editable)
+        self.remove_target_btn.setEnabled(can_remove)
+
+        if active_role == "cutout":
+            hint = (
+                "Cutout mode: box or green-point the interior hole to subtract it"
+                if english
+                else "镂空反向提取：框选或绿点标出内部孔洞，将从产品主体中反向扣除"
+            )
+            self.target_role_hint.setStyleSheet("color: #fb7185; font-size: 12px; font-weight: 500;")
+        elif len(self._object_prompts) > 1:
+            hint = (
+                "Multi-object: foreground targets merge; cutouts subtract"
+                if english
+                else "多目标模式：前景目标自动合并，镂空目标反向扣除"
+            )
+            self.target_role_hint.setStyleSheet("")
+        else:
+            hint = (
+                "Use '+ FG' for multiple parts or '+ Cutout' for interior holes"
+                if english
+                else "可点「+ 前景」标多部件，或「+ 镂空」反向提取内部孔洞"
+            )
+            self.target_role_hint.setStyleSheet("")
+        self.target_role_hint.setText(hint)
+
+    def _add_prompt_object(self, role: str) -> None:
+        if self.prompt_canvas._read_only:
+            return
+        oid = self._next_obj_id
+        self._next_obj_id += 1
+        self._object_prompts[oid] = {}
+        self._object_roles[oid] = "cutout" if role == "cutout" else "foreground"
+        self._active_obj_id = oid
+        self._sync_primary_alias()
+        self._refresh_target_controls()
+        self._sync_canvas_for_frame(self.frame_dial.currentIndex())
+        self._refresh_summary_label()
+
+    def _remove_active_prompt_object(self) -> None:
+        if self.prompt_canvas._read_only:
+            return
+        active_role = self._object_roles.get(self._active_obj_id, "foreground")
+        fg_count = sum(1 for r in self._object_roles.values() if r != "cutout")
+        if active_role != "cutout" and fg_count <= 1:
+            return
+        self._object_prompts.pop(self._active_obj_id, None)
+        self._object_roles.pop(self._active_obj_id, None)
+        fg_ids = [oid for oid in sorted(self._object_prompts) if self._object_roles.get(oid) != "cutout"]
+        self._active_obj_id = fg_ids[0] if fg_ids else sorted(self._object_prompts)[0]
+        self._sync_primary_alias()
+        self.frame_dial.set_marks(self._all_marked_frames())
+        self._refresh_target_controls()
+        self._sync_canvas_for_frame(self.frame_dial.currentIndex())
+        self._refresh_summary_label()
+
+    def _on_active_target_changed(self, index: int) -> None:
+        oid = self.target_combo.itemData(index)
+        if oid is None or oid not in self._object_prompts:
+            return
+        self._active_obj_id = int(oid)
+        self._refresh_target_controls()
+        self._sync_canvas_for_frame(self.frame_dial.currentIndex())
+
+    def _sync_canvas_for_frame(self, idx: int) -> None:
+        active_map = self._object_prompts.get(self._active_obj_id, {})
+        existing = active_map.get(idx, KeyframePrompt()) if idx >= 0 else KeyframePrompt()
+        overlays = []
+        if idx >= 0:
+            for oid in sorted(self._object_prompts.keys()):
+                if oid == self._active_obj_id:
+                    continue
+                kp = self._object_prompts[oid].get(idx)
+                if kp is not None and not kp.is_empty():
+                    overlays.append((
+                        self._target_label(oid),
+                        self._object_roles.get(oid, "foreground"),
+                        self._target_color(oid),
+                        kp,
+                    ))
+        self.prompt_canvas.set_prompt(existing, emit_signal=False)
+        self.prompt_canvas.set_active_target(
+            self._target_label(self._active_obj_id) if (len(self._object_prompts) > 1 or self._object_roles.get(self._active_obj_id) == "cutout") else "",
+            self._object_roles.get(self._active_obj_id, "foreground"),
+            self._target_color(self._active_obj_id),
+            overlays,
+        )
+
     def _has_valid_foreground_prompt(self) -> bool:
         if not self._loaded_files or self._inspecting_task_id is not None:
             return False
-        return any(
-            kp.box is not None or any(label == 1 for label in kp.labels)
-            for kp in self._keyframe_prompts.values()
-        )
+        for oid, fmap in self._object_prompts.items():
+            if self._object_roles.get(oid, "foreground") == "cutout":
+                continue
+            if any(kp.box is not None or any(label == 1 for label in kp.labels) for kp in fmap.values()):
+                return True
+        return False
 
     def _refresh_submit_state(self) -> None:
         if not hasattr(self, "start_btn"):
@@ -1195,14 +1428,15 @@ class MainWindow(QMainWindow):
             )
         else:
             self.start_btn.setToolTip(
-                "Draw a box or add at least one foreground point (green) on a keyframe first"
+                "Draw a box or add at least one foreground point (green) on a foreground target first"
                 if english
-                else "请至少在一个关键帧上画框或标注前景点（绿点）"
+                else "请至少在一个前景目标的关键帧上画框或标注前景点（绿点）"
             )
 
     def _refresh_summary_label(self) -> None:
         english = self._applied_language == "en"
-        if not self._keyframe_prompts:
+        marked_frames = sorted(self._all_marked_frames())
+        if not marked_frames:
             summary = (
                 "Keyframes: none (draw a box or add a foreground point before submitting)"
                 if english
@@ -1213,34 +1447,58 @@ class MainWindow(QMainWindow):
             self._refresh_submit_state()
             return
 
-        parts = []
         has_fg = False
-        for f_idx in sorted(self._keyframe_prompts.keys()):
-            kp = self._keyframe_prompts[f_idx]
-            sub = []
-            if kp.box is not None:
-                sub.append("Box" if english else "框")
-                has_fg = True
-            if kp.points:
-                pos = sum(1 for l in kp.labels if l == 1)
-                neg = len(kp.labels) - pos
-                if pos > 0:
+        fg_obj_count = 0
+        cutout_obj_count = 0
+        for oid, fmap in self._object_prompts.items():
+            if not fmap:
+                continue
+            role = self._object_roles.get(oid, "foreground")
+            if role == "cutout":
+                cutout_obj_count += 1
+            else:
+                fg_obj_count += 1
+                if any(kp.box is not None or any(l == 1 for l in kp.labels) for kp in fmap.values()):
                     has_fg = True
-                sub.append(f"+{pos}/-{neg}" if english else f"绿{pos}/红{neg}")
+
+        parts = []
+        for f_idx in marked_frames:
+            sub = []
+            for oid in sorted(self._object_prompts.keys()):
+                kp = self._object_prompts[oid].get(f_idx)
+                if kp is None or kp.is_empty():
+                    continue
+                item_bits = []
+                if kp.box is not None:
+                    item_bits.append("Box" if english else "框")
+                if kp.points:
+                    pos = sum(1 for l in kp.labels if l == 1)
+                    neg = len(kp.labels) - pos
+                    item_bits.append(f"+{pos}/-{neg}" if english else f"绿{pos}/红{neg}")
+                tag = f"{self._target_label(oid)}:" if (len(self._object_prompts) > 1 or self._object_roles.get(oid) == "cutout") else ""
+                sub.append(f"{tag}{'+'.join(item_bits)}")
             parts.append(
-                f"#{f_idx + 1}({'+'.join(sub)})" if english else f"第 {f_idx + 1} 帧({'+'.join(sub)})"
+                f"#{f_idx + 1}({'; '.join(sub)})" if english else f"第 {f_idx + 1} 帧({'; '.join(sub)})"
+            )
+
+        obj_tag = ""
+        if fg_obj_count > 1 or cutout_obj_count > 0:
+            obj_tag = (
+                f" [FG×{fg_obj_count}, Cutout×{cutout_obj_count}]"
+                if english
+                else f" [前景×{fg_obj_count}, 镂空×{cutout_obj_count}]"
             )
 
         if not has_fg:
-            tip = " [Add a box or green point]" if english else " [请画框或添加前景绿点]"
-        elif len(parts) >= 2 and self.bidir_cb.isChecked():
+            tip = " [Add a foreground box or green point]" if english else " [请先在前景目标上画框或添加绿点]"
+        elif len(marked_frames) >= 2 and self.bidir_cb.isChecked():
             tip = " [Bidirectional fusion]" if english else " [将触发双向融合]"
         else:
             tip = ""
         summary = (
-            f"Annotated {len(parts)} keyframe(s): {', '.join(parts)}{tip}"
+            f"Annotated {len(marked_frames)} keyframe(s){obj_tag}: {', '.join(parts)}{tip}"
             if english
-            else f"已标注 {len(parts)} 个关键帧：{' 、 '.join(parts)}{tip}"
+            else f"已标注 {len(marked_frames)} 个关键帧{obj_tag}：{' 、 '.join(parts)}{tip}"
         )
         self.annotated_summary_label.setText(summary)
         self.annotated_summary_label.setToolTip(summary)
@@ -1257,13 +1515,14 @@ class MainWindow(QMainWindow):
             self.mode_point_btn,
         ):
             button.setEnabled(editable)
+        self._refresh_target_controls()
 
     def _load_sequence_preview(self, folder: str) -> None:
         self._inspecting_task_id = None
         self._set_annotation_editable(True)
         self._loaded_files = capture_sequence(folder)
         self._image_paths = [entry.path for entry in self._loaded_files]
-        self._keyframe_prompts.clear()
+        self._reset_prompt_objects()
         count = len(self._image_paths)
 
         self.frame_dial.reset(self._image_paths)
@@ -1272,7 +1531,7 @@ class MainWindow(QMainWindow):
             self.seq_info_label.setText(f"已加载 {count} 张图片（按自然顺序排列）")
             self.prompt_canvas.reset_zoom()
             self.prompt_canvas.clear_frame()
-            self.prompt_canvas.set_prompt(KeyframePrompt(), emit_signal=False)
+            self._sync_canvas_for_frame(0)
             self.prompt_loader.reset(
                 [(path,) for path in self._image_paths], self._PROMPT_PREVIEW_DIM
             )
@@ -1282,6 +1541,7 @@ class MainWindow(QMainWindow):
             self.prompt_canvas.reset_zoom()
             self.prompt_canvas.clear_frame()
             self.prompt_canvas.clear_prompts()
+            self._sync_canvas_for_frame(-1)
             self.prompt_loader.reset((), self._PROMPT_PREVIEW_DIM)
             self._append_log("警告: 选定目录下没有可处理的图片文件。")
 
@@ -1294,8 +1554,7 @@ class MainWindow(QMainWindow):
 
     def _on_keyframe_changed(self, idx: int) -> None:
         if 0 <= idx < len(self._image_paths):
-            existing = self._keyframe_prompts.get(idx, KeyframePrompt())
-            self.prompt_canvas.set_prompt(existing, emit_signal=False)
+            self._sync_canvas_for_frame(idx)
             self.prompt_loader.request(idx)
 
     def _on_prompt_frame_ready(self, idx: int, pixels, error: str) -> None:
@@ -1322,9 +1581,11 @@ class MainWindow(QMainWindow):
     def _on_clear_all_frames(self) -> None:
         if not self._image_paths:
             return
-        self._keyframe_prompts.clear()
+        for fmap in self._object_prompts.values():
+            fmap.clear()
         self.frame_dial.set_marks(())
-        self.prompt_canvas.set_prompt(KeyframePrompt(), emit_signal=False)
+        self._sync_canvas_for_frame(self.frame_dial.currentIndex())
+        self._refresh_target_controls()
         self._refresh_summary_label()
 
     def _on_prompts_changed(self) -> None:
@@ -1332,13 +1593,15 @@ class MainWindow(QMainWindow):
         if idx < 0 or idx >= len(self._image_paths):
             return
 
+        active_map = self._object_prompts.setdefault(self._active_obj_id, {})
         kp = self.prompt_canvas.get_prompt()
         if kp.is_empty():
-            self._keyframe_prompts.pop(idx, None)
+            active_map.pop(idx, None)
         else:
-            self._keyframe_prompts[idx] = kp
+            active_map[idx] = kp
 
-        self.frame_dial.set_marks(self._keyframe_prompts.keys())
+        self.frame_dial.set_marks(self._all_marked_frames())
+        self._refresh_target_controls()
         self._refresh_summary_label()
 
     @staticmethod
@@ -1371,13 +1634,13 @@ class MainWindow(QMainWindow):
         self._set_annotation_editable(True)
         self._loaded_files = ()
         self._image_paths = []
-        self._keyframe_prompts.clear()
+        self._reset_prompt_objects()
         self.input_dir_edit.clear()
         self.frame_dial.reset([])
         self.prompt_loader.reset((), self._PROMPT_PREVIEW_DIM)
         self.prompt_canvas.reset_zoom()
         self.prompt_canvas.clear_frame()
-        self.prompt_canvas.set_prompt(KeyframePrompt(), emit_signal=False)
+        self._sync_canvas_for_frame(-1)
         self.seq_info_label.setText(
             "No sequence loaded (originals are backed up before processing)"
             if self._applied_language == "en"
@@ -1402,23 +1665,19 @@ class MainWindow(QMainWindow):
         self._set_annotation_editable(False)
         self._loaded_files = ()
         self._image_paths = paths
-        self._keyframe_prompts = {
-            idx: kp.clone()
-            for idx, kp in task.config.keyframe_prompts.items()
-            if 0 <= idx < len(paths) and not kp.is_empty()
-        }
-        start_idx = min(self._keyframe_prompts) if self._keyframe_prompts else 0
+        obj_prompts, obj_roles = task.config.resolved_object_prompts(total_frames=len(paths))
+        self._load_prompt_objects(obj_prompts, obj_roles, len(paths))
+        marked = sorted(self._all_marked_frames())
+        start_idx = marked[0] if marked else 0
         self.frame_dial.blockSignals(True)
         self.frame_dial.reset(self._image_paths)
-        self.frame_dial.set_marks(self._keyframe_prompts.keys())
+        self.frame_dial.set_marks(marked)
         if start_idx > 0:
             self.frame_dial.setCurrentIndex(start_idx)
         self.frame_dial.blockSignals(False)
         self.prompt_canvas.reset_zoom()
         self.prompt_canvas.clear_frame()
-        self.prompt_canvas.set_prompt(
-            self._keyframe_prompts.get(start_idx, KeyframePrompt()), emit_signal=False
-        )
+        self._sync_canvas_for_frame(start_idx)
         self.prompt_loader.reset(
             [(p,) for p in self._image_paths],
             self._PROMPT_PREVIEW_DIM,
@@ -1444,9 +1703,9 @@ class MainWindow(QMainWindow):
                 self,
                 "Notice" if english else "提示",
                 (
-                    "Please draw a bounding box or add at least one foreground point (green) on a keyframe before adding to the queue."
+                    "Please draw a bounding box or add at least one foreground point (green) on a foreground target before adding to the queue."
                     if english
-                    else "请至少在一个关键帧上画框或标注前景点（绿点）后再添加到队列。"
+                    else "请至少在一个前景目标的关键帧上画框或标注前景点（绿点）后再添加到队列。"
                 ),
             )
             return
@@ -1455,13 +1714,21 @@ class MainWindow(QMainWindow):
         if local_ckpt and not Path(local_ckpt).is_file():
             QMessageBox.warning(self, "提示", f"指定的本地权重文件不存在：\n{local_ckpt}")
             return
+        cloned_objects = {
+            oid: {idx: kp.clone() for idx, kp in fmap.items() if not kp.is_empty()}
+            for oid, fmap in self._object_prompts.items()
+            if any(not kp.is_empty() for kp in fmap.values())
+        }
+        cloned_roles = {oid: self._object_roles.get(oid, "foreground") for oid in cloned_objects}
         cfg = ProcessConfig(
             input_dir=input_dir,
             backup_template=self.settings_dialog.backup_edit.text(),
             model_id=self.model_combo.currentData(),
             local_checkpoint=local_ckpt,
             local_model_cfg=self._infer_local_cfg(local_ckpt) if local_ckpt else "",
-            keyframe_prompts={idx: kp.clone() for idx, kp in self._keyframe_prompts.items()},
+            keyframe_prompts={idx: kp.clone() for idx, kp in self._keyframe_prompts.items() if not kp.is_empty()},
+            object_prompts=cloned_objects,
+            object_roles=cloned_roles,
             enable_bidirectional=self.bidir_cb.isChecked(),
             infer_max_size=self.infer_size_spin.value(),
             offload_video_to_cpu=self.offload_cb.isChecked(),
@@ -1760,7 +2027,7 @@ class MainWindow(QMainWindow):
         if not task or self._closing_tasks or not self._manager.can_restore(task.id):
             return
         english = self._applied_language == "en"
-        if self._loaded_files and self._inspecting_task_id is None and self._keyframe_prompts:
+        if self._loaded_files and self._inspecting_task_id is None and any(self._object_prompts.values()):
             answer = QMessageBox.question(
                 self,
                 "Restore & Re-annotate" if english else "还原重标",
@@ -1780,12 +2047,13 @@ class MainWindow(QMainWindow):
             elif self.tabs.currentIndex() == 1:
                 target_frame = self.compare_widget.frame_dial.currentIndex()
 
-        saved_prompts = {
-            idx: kp.clone()
-            for idx, kp in task.config.keyframe_prompts.items()
-            if not kp.is_empty()
+        resolved_prompts, resolved_roles = task.config.resolved_object_prompts()
+        saved_obj_prompts = {
+            oid: {idx: kp.clone() for idx, kp in fmap.items() if not kp.is_empty()}
+            for oid, fmap in resolved_prompts.items()
         }
-        self._reannotate_pending[task.id] = (task.directory, saved_prompts, target_frame)
+        saved_obj_roles = dict(resolved_roles)
+        self._reannotate_pending[task.id] = (task.directory, saved_obj_prompts, saved_obj_roles, target_frame)
         self._clear_restoring_preview(task.id)
         keep_prb = bool(task.backup_dir) and is_prb_file(Path(task.backup_dir))
         try:
@@ -1888,6 +2156,7 @@ class MainWindow(QMainWindow):
         self.task_cancel_all_btn.setText("Cancel All" if english else "取消全部")
         for task_id in list(self._task_rows):
             self._update_task_row(task_id)
+        self._refresh_target_controls()
         self._refresh_summary_label()
         self._refresh_selected_task()
         self._refresh_queue_summary()
@@ -1969,30 +2238,24 @@ class MainWindow(QMainWindow):
                 )
             return
         if pending is not None:
-            target_dir, saved_prompts, target_frame = pending
+            target_dir, saved_obj_prompts, saved_obj_roles, target_frame = pending
             try:
                 canonical = str(Path(target_dir).resolve())
                 self._load_sequence_preview(canonical)
                 self.input_dir_edit.setText(canonical)
-                self._keyframe_prompts = {
-                    idx: kp.clone()
-                    for idx, kp in saved_prompts.items()
-                    if 0 <= idx < len(self._image_paths) and not kp.is_empty()
-                }
-                self.frame_dial.set_marks(self._keyframe_prompts.keys())
+                self._load_prompt_objects(saved_obj_prompts, saved_obj_roles, len(self._image_paths))
+                marked = sorted(self._all_marked_frames())
+                self.frame_dial.set_marks(marked)
                 if target_frame is not None and 0 <= target_frame < len(self._image_paths):
                     start_idx = target_frame
-                elif self._keyframe_prompts:
-                    start_idx = min(self._keyframe_prompts)
+                elif marked:
+                    start_idx = marked[0]
                 else:
                     start_idx = 0
                 if start_idx != self.frame_dial.currentIndex():
                     self.frame_dial.setCurrentIndex(start_idx)
                 else:
-                    self.prompt_canvas.set_prompt(
-                        self._keyframe_prompts.get(start_idx, KeyframePrompt()),
-                        emit_signal=False,
-                    )
+                    self._sync_canvas_for_frame(start_idx)
                     self.prompt_loader.request(start_idx)
                 self._refresh_summary_label()
                 self.tabs.setCurrentIndex(0)
