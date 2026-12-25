@@ -891,9 +891,9 @@ class MainWindow(QMainWindow):
         self.prompt_canvas = PromptCanvasWidget()
         self.prompt_canvas.prompts_changed.connect(self._on_prompts_changed)
         self.prompt_canvas.zoom_changed.connect(self._on_zoom_changed)
-        self._PROMPT_PREVIEW_DIM = 1600
+        self._PROMPT_PREVIEW_DIM = 0  # 标注页始终使用 1:1 原始分辨率原图（后台异步解码 + 缓存）
         self.prompt_loader = PreviewLoader(
-            self, capacity=16, offsets=(0, 1, -1, 2, -2, 3, -3)
+            self, capacity=8, offsets=(0, 1, -1, 2, -2)
         )
         self.prompt_loader.ready.connect(self._on_prompt_frame_ready)
         self.prompt_canvas.visibility_changed.connect(self.prompt_loader.set_active)

@@ -31,8 +31,9 @@ def decode_preview(path, limit):
             orientation = None
         if orientation in (5, 6, 7, 8):
             orig_w, orig_h = orig_h, orig_w
-        # Reduce JPEG decoding work before allocating full-resolution pixels.
-        if source.format == "JPEG":
+        # Reduce JPEG decoding work only when a preview dimension cap is requested.
+        downscale = limit is not None and limit > 0
+        if downscale and source.format == "JPEG":
             source.draft("RGB", (limit, limit))
         image = ImageOps.exif_transpose(source) if orientation not in (None, 1) else source
         if "A" in image.getbands() or "transparency" in image.info:
@@ -41,8 +42,9 @@ def decode_preview(path, limit):
             image.paste(rgba, mask=rgba.getchannel("A"))
         elif image.mode != "RGB":
             image = image.convert("RGB")
-        sampling = Image.Resampling.BILINEAR if limit <= 900 else Image.Resampling.LANCZOS
-        image.thumbnail((limit, limit), sampling)
+        if downscale:
+            sampling = Image.Resampling.BILINEAR if limit <= 900 else Image.Resampling.LANCZOS
+            image.thumbnail((limit, limit), sampling)
         data = image.tobytes()
         qimg = QImage(data, image.width, image.height, image.width * 3,
                       QImage.Format.Format_RGB888).copy()

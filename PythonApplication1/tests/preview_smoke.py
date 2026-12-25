@@ -195,11 +195,11 @@ with tempfile.TemporaryDirectory() as tmp:
     until(lambda: not win.prompt_loader.busy)
     assert win.frame_dial.currentIndex() == 30
     assert calls[1] == "30.jpg"
-    assert len(calls) == 8  # 0.jpg + 30.jpg + 6 prefetched neighbors (skipped 23+ intermediate frames)
+    assert len(calls) == 6  # 0.jpg + 30.jpg + 4 prefetched neighbors (skipped 25+ intermediate frames)
     assert not win.prompt_canvas._loading
     assert (win.prompt_canvas._orig_w, win.prompt_canvas._orig_h) == (2400, 1800)
-    assert win.prompt_canvas._pixmap.width() <= 1600
-    assert win.prompt_canvas._pixmap.height() <= 1600
+    assert win.prompt_canvas._pixmap.width() == 2400
+    assert win.prompt_canvas._pixmap.height() == 1800
     rect = win.prompt_canvas._compute_draw_rect()
     cx, cy = win.prompt_canvas._widget_to_image(rect.center(), rect)
     assert abs(cx - 1200.0) < 10.0 and abs(cy - 900.0) < 10.0
