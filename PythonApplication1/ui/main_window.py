@@ -165,6 +165,7 @@ class MainWindow(QMainWindow):
             self.settings_dialog.theme_combo
         ).setText("界面主题:")
         self._restore_preferences()
+        self._refresh_summary_label()
         self._refresh_queue_summary()
         self._refresh_selected_log()
         self.settings_dialog.language_changed.connect(self._set_language)
@@ -391,7 +392,7 @@ class MainWindow(QMainWindow):
             "撤销标点": "Undo Point",
             "清空当前帧": "Clear Current Frame",
             "清空全部帧": "Clear All Frames",
-            "已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）": "Keyframes: none (defaults to the center of frame 1)",
+            "已标注关键帧：无（请至少画框或标注一个前景绿点后再提交）": "Keyframes: none (draw a box or add a foreground point before submitting)",
             "1. 多关键帧 Box / 点标注": "1. Multi-keyframe Box / Point Annotation",
             "2. 原图 vs 结果对照": "2. Before vs. After",
             "3. 360° 旋转预览": "3. 360° Turntable Preview",
@@ -424,6 +425,7 @@ class MainWindow(QMainWindow):
             self.tabs.setTabText(index, name)
 
         dynamic_widgets = {
+            self.annotated_summary_label,
             self.queue_status_label,
             self.device_status_label,
             self.log_btn,
@@ -890,7 +892,7 @@ class MainWindow(QMainWindow):
         self.prompt_hint_label.setObjectName("mutedText")
         pt_layout.addWidget(self.prompt_hint_label)
 
-        self.annotated_summary_label = QLabel("已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）")
+        self.annotated_summary_label = QLabel("已标注关键帧：无（请至少画框或标注一个前景绿点后再提交）")
         self.annotated_summary_label.setObjectName("accentText")
         self.annotated_summary_label.setWordWrap(True)
         self.annotated_summary_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -1049,30 +1051,78 @@ class MainWindow(QMainWindow):
         selected_model = self.model_combo.itemData(index)
         self._append_log(f"已选择 SAM 2 模型: {selected_model}")
 
+    def _has_valid_foreground_prompt(self) -> bool:
+        if not self._loaded_files or self._inspecting_task_id is not None:
+            return False
+        return any(
+            kp.box is not None or any(label == 1 for label in kp.labels)
+            for kp in self._keyframe_prompts.values()
+        )
+
+    def _refresh_submit_state(self) -> None:
+        if not hasattr(self, "start_btn"):
+            return
+        english = self._applied_language == "en"
+        can_submit = (not self._closing_tasks) and self._has_valid_foreground_prompt()
+        self.start_btn.setEnabled(can_submit)
+        if can_submit:
+            self.start_btn.setToolTip("")
+        elif not self._loaded_files or self._inspecting_task_id is not None:
+            self.start_btn.setToolTip(
+                "Select a sequence folder first" if english else "请先选择图片序列目录"
+            )
+        else:
+            self.start_btn.setToolTip(
+                "Draw a box or add at least one foreground point (green) on a keyframe first"
+                if english
+                else "请至少在一个关键帧上画框或标注前景点（绿点）"
+            )
+
     def _refresh_summary_label(self) -> None:
+        english = self._applied_language == "en"
         if not self._keyframe_prompts:
-            summary = ("Keyframes: none (defaults to the center of frame 1)" if self._applied_language == "en"
-                       else "已标注关键帧：无（未标注时默认以第 1 帧中心点追踪）")
+            summary = (
+                "Keyframes: none (draw a box or add a foreground point before submitting)"
+                if english
+                else "已标注关键帧：无（请至少画框或标注一个前景绿点后再提交）"
+            )
             self.annotated_summary_label.setText(summary)
             self.annotated_summary_label.setToolTip(summary)
+            self._refresh_submit_state()
             return
 
         parts = []
+        has_fg = False
         for f_idx in sorted(self._keyframe_prompts.keys()):
             kp = self._keyframe_prompts[f_idx]
             sub = []
             if kp.box is not None:
-                sub.append("框")
+                sub.append("Box" if english else "框")
+                has_fg = True
             if kp.points:
                 pos = sum(1 for l in kp.labels if l == 1)
                 neg = len(kp.labels) - pos
-                sub.append(f"绿{pos}/红{neg}")
-            parts.append(f"第 {f_idx + 1} 帧({'+'.join(sub)})")
+                if pos > 0:
+                    has_fg = True
+                sub.append(f"+{pos}/-{neg}" if english else f"绿{pos}/红{neg}")
+            parts.append(
+                f"#{f_idx + 1}({'+'.join(sub)})" if english else f"第 {f_idx + 1} 帧({'+'.join(sub)})"
+            )
 
-        tip = " [将触发双向融合]" if len(parts) >= 2 and self.bidir_cb.isChecked() else ""
-        summary = f"已标注 {len(parts)} 个关键帧：{' 、 '.join(parts)}{tip}"
+        if not has_fg:
+            tip = " [Add a box or green point]" if english else " [请画框或添加前景绿点]"
+        elif len(parts) >= 2 and self.bidir_cb.isChecked():
+            tip = " [Bidirectional fusion]" if english else " [将触发双向融合]"
+        else:
+            tip = ""
+        summary = (
+            f"Annotated {len(parts)} keyframe(s): {', '.join(parts)}{tip}"
+            if english
+            else f"已标注 {len(parts)} 个关键帧：{' 、 '.join(parts)}{tip}"
+        )
         self.annotated_summary_label.setText(summary)
         self.annotated_summary_label.setToolTip(summary)
+        self._refresh_submit_state()
 
     def _set_annotation_editable(self, editable: bool) -> None:
         self.prompt_canvas.set_read_only(not editable)
@@ -1265,6 +1315,18 @@ class MainWindow(QMainWindow):
         input_dir = self.input_dir_edit.text().strip()
         if not input_dir or not Path(input_dir).is_dir() or not self._loaded_files:
             QMessageBox.warning(self, "提示", "请先选择有效的图片序列目录。")
+            return
+        if not self._has_valid_foreground_prompt():
+            english = self._applied_language == "en"
+            QMessageBox.warning(
+                self,
+                "Notice" if english else "提示",
+                (
+                    "Please draw a bounding box or add at least one foreground point (green) on a keyframe before adding to the queue."
+                    if english
+                    else "请至少在一个关键帧上画框或标注前景点（绿点）后再添加到队列。"
+                ),
+            )
             return
 
         local_ckpt = self.local_ckpt_edit.text().strip().strip('"') or self._bundled_checkpoint()
@@ -1644,6 +1706,7 @@ class MainWindow(QMainWindow):
         self.task_cancel_all_btn.setText("Cancel All" if english else "取消全部")
         for task_id in list(self._task_rows):
             self._update_task_row(task_id)
+        self._refresh_summary_label()
         self._refresh_selected_task()
         self._refresh_queue_summary()
 

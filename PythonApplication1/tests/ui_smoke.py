@@ -148,10 +148,16 @@ with tempfile.TemporaryDirectory() as tmp:
         p=w.settings_btn.mapTo(w,w.settings_btn.rect().bottomRight())
         assert p.x()>w.width()-60 and p.y()>w.height()-60
 
-    # Submitting clears the loaded directory and annotation workspace; completing auto-switches to 360 preview.
+    # Submitting without any box or foreground point is blocked (button disabled + hard guard).
     w.tabs.setCurrentIndex(0); app.processEvents()
     w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
+    assert not w.start_btn.isEnabled()
+    w.prompt_canvas.set_prompt(KeyframePrompt(points=[(10.0, 10.0)], labels=[0]))
+    assert not w.start_btn.isEnabled()
+    w.prompt_canvas.set_prompt(KeyframePrompt(box=(5.0, 5.0, 60.0, 50.0)))
+    assert w.start_btn.isEnabled()
     w._submit_task(); app.processEvents()
+    assert not w.start_btn.isEnabled()
     assert w.input_dir_edit.text() == ""
     assert not w._loaded_files and not w._image_paths and w.frame_dial.count() == 0
     tid = w._selected_task_id()
@@ -222,6 +228,7 @@ with tempfile.TemporaryDirectory() as tmp:
     w._apply_language("zh-CN"); app.processEvents()
     assert w.task_tree.headerItem().text(0) == "Product"
     w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
+    w.prompt_canvas.set_prompt(KeyframePrompt(box=(5.0, 5.0, 60.0, 50.0)))
     w._submit_task(); app.processEvents()
     tid_a = w._selected_task_id()
     w._manager.tasks[tid_a].status = "running"
@@ -231,6 +238,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert w._status_delegate._timer.isActive()
 
     w.input_dir_edit.setText(str(folder)); w._load_sequence_preview(str(folder))
+    w.prompt_canvas.set_prompt(KeyframePrompt(points=[(25.0, 25.0)], labels=[1]))
     w._submit_task(); app.processEvents()
     tid_b = w._selected_task_id()
     assert tid_b != tid_a
