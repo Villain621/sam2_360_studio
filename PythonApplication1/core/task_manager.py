@@ -17,16 +17,17 @@ from core.worker import BatchProcessWorker, PrepWorker, PreparedTask
 
 
 class RestoreWorker(QThread):
-    def __init__(self, task, parent):
+    def __init__(self, task, parent, *, remove_backup: bool = False):
         super().__init__(parent)
         self.task_id = task.id
         self.previous = task.status, task.stage, task.progress, task.error
         self.args = task.directory, task.backup_dir, task.replacements
+        self.remove_backup = remove_backup
         self.error = ""
 
     def run(self):
         try:
-            restore_images(*self.args)
+            restore_images(*self.args, remove_backup=self.remove_backup)
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
 
@@ -346,11 +347,11 @@ class BatchTaskManager(QObject):
             and self.queue.can_restore(task_id)
         )
 
-    def restore(self, task_id):
+    def restore(self, task_id, *, remove_backup: bool = False):
         if not self.can_restore(task_id):
             raise ValueError("任务已变化或目录仍在使用，暂时不能还原")
         task = self.tasks[task_id]
-        worker = RestoreWorker(task, self)
+        worker = RestoreWorker(task, self, remove_backup=remove_backup)
         self._restores[task_id] = worker
         task.status, task.stage, task.error = "restoring", "正在校验并还原原图…", ""
         worker.finished.connect(self._restore_done, Qt.ConnectionType.QueuedConnection)
@@ -375,7 +376,10 @@ class BatchTaskManager(QObject):
             task.status, task.stage = "restored", f"已还原 {len(task.replacements)} 张原图"
             task.results_valid = False
             task.progress = 100
-            self._log(task.id, task.stage + "，备份保留于 " + task.backup_dir)
+            if worker.remove_backup:
+                self._log(task.id, task.stage + "，已清理原备份目录")
+            else:
+                self._log(task.id, task.stage + "，备份保留于 " + task.backup_dir)
         worker.deleteLater()
         self._notify(task.id)
         self.restore_finished.emit(task.id, worker.error)

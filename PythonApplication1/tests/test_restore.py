@@ -100,3 +100,18 @@ class RestoreTests(unittest.TestCase):
         restore_from_backup_folder(self.backup, SUPPORTED_EXTENSIONS, self.root)
         self.assertTrue(self.backup.exists())
         self.assertTrue(extra.exists())
+
+    def test_restore_images_remove_backup_and_extra_file_guard(self):
+        restore_images(self.root, self.backup, self.files, remove_backup=True)
+        for entry in self.files:
+            self.assertEqual((self.root / entry.name).read_bytes(), b"original")
+        self.assertFalse(self.backup.exists())
+
+    def test_restore_images_remove_backup_keeps_extra_files(self):
+        extra = self.backup / "note.txt"
+        extra.write_text("keep", encoding="utf-8")
+        restore_images(self.root, self.backup, self.files, remove_backup=True)
+        for entry in self.files:
+            self.assertEqual((self.root / entry.name).read_bytes(), b"original")
+        self.assertTrue(self.backup.exists())
+        self.assertTrue(extra.exists())

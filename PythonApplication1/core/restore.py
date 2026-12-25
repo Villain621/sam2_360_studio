@@ -28,7 +28,7 @@ def _verify(path, expected):
         raise ValueError(f"文件缺失、已修改或路径异常，停止还原：{path}")
 
 
-def restore_images(directory, backup_dir, replacements):
+def restore_images(directory, backup_dir, replacements, *, remove_backup=False):
     root, backup = Path(directory), Path(backup_dir)
     if (not replacements or not root.is_absolute() or root.resolve() != root
             or backup.parent != root or backup.resolve() != backup or not backup.is_dir()):
@@ -61,6 +61,9 @@ def restore_images(directory, backup_dir, replacements):
                 _verify(target, entry.output)
                 os.replace(staged / entry.name, target)
                 committed.append(entry)
+            if remove_backup:
+                for entry in committed:
+                    _verify(root / entry.name, entry.original)
         except Exception as exc:
             for entry in reversed(committed):
                 try:
@@ -72,6 +75,12 @@ def restore_images(directory, backup_dir, replacements):
             if keep:
                 raise RuntimeError(f"回滚未完成，请检查原图备份和暂存目录 {work}") from exc
             raise
+        if remove_backup:
+            # Remove the backup folder only after every restored file is verified and no extra files exist.
+            entries = list(backup.iterdir())
+            restored_names = {entry.name for entry in replacements}
+            if all(p.is_file() and not p.is_symlink() and p.name in restored_names for p in entries):
+                shutil.rmtree(backup)
     finally:
         if not keep:
             shutil.rmtree(work, ignore_errors=True)

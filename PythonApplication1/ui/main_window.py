@@ -5,7 +5,7 @@ import sys
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QSize, QSettings, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QPainter, QPen
+from PySide6.QtGui import QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -40,6 +40,7 @@ from config import (
     LOCAL_CFG_MAP,
     ProcessConfig,
     SAM2_HF_MODELS,
+    SUPPORTED_EXTENSIONS,
 )
 from core.task_manager import BatchTaskManager
 from core.task_scheduler import (
@@ -130,6 +131,8 @@ class MainWindow(QMainWindow):
         self._auto_remove_cancelled = set()
         self._auto_remove_on_finish = set()
         self._auto_previewed_tasks = set()
+        self._reannotate_pending = {}
+        self._last_browse_dir = ""
         self._inspecting_task_id = None
         self._adding_task = False
         self._saved_left_width = 400
@@ -147,8 +150,10 @@ class MainWindow(QMainWindow):
         self._committed_language = "zh-CN"
         self._committed_theme = "dark"
         self._committed_settings = {}
+        self.setAcceptDrops(True)
         self.settings_dialog = SettingsDialog(self)
         self._build_ui()
+        self._setup_shortcuts()
         self._manager.restore_finished.connect(self._restore_finished)
         self._manager.task_added.connect(self._add_task_row)
         self._manager.task_changed.connect(self._update_task_row)
@@ -260,6 +265,8 @@ class MainWindow(QMainWindow):
             "target_height": int(self._settings.value("target_height", 1600)),
             "margin_pct": int(self._settings.value("margin_pct", 8)),
         }
+        self._applied_settings_loaded = True
+        self._last_browse_dir = str(self._settings.value("last_browse_dir", "") or "")
         self._apply_settings_snapshot(snapshot)
         self._committed_settings = snapshot
         self._retranslate_ui(language)
@@ -435,6 +442,7 @@ class MainWindow(QMainWindow):
             self.settings_btn,
             self.zoom_label,
             self.task_action_btn,
+            self.task_reannotate_btn,
             self.history_btn,
             self.sidebar_toggle_btn,
         }
@@ -494,11 +502,13 @@ class MainWindow(QMainWindow):
         english = language == "en"
         labels = (
             (self.clear_box_btn, "清除当前框", "Clear current box"),
-            (self.undo_pt_btn, "撤销标点", "Undo last point"),
+            (self.undo_pt_btn, "撤销标点 (Ctrl+Z)", "Undo last point (Ctrl+Z)"),
             (self.clear_cur_btn, "清空当前帧", "Clear current frame"),
             (self.clear_all_btn, "清空全部帧", "Clear all frames"),
-            (self.mode_box_btn, "框选模式：拖动鼠标绘制目标框", "Box mode: drag to draw a bounding box"),
-            (self.mode_point_btn, "标点微调：左键前景点／右键背景点", "Point refinement: left foreground / right background"),
+            (self.mode_box_btn, "框选模式 (B)：拖动鼠标绘制目标框", "Box mode (B): drag to draw a bounding box"),
+            (self.mode_point_btn, "标点微调 (P)：左键前景点／右键背景点", "Point refinement (P): left foreground / right background"),
+            (self.browse_btn, "选择序列目录 (Ctrl+O)，也支持直接拖入文件夹", "Browse sequence folder (Ctrl+O), or drag & drop a folder"),
+            (self.preview_360_widget.play_btn, "自动旋转 / 暂停 (Space)", "Auto-rotate / Pause (Space)"),
             (self.zoom_out_btn, "缩小图片（滚轮向下）", "Zoom out (scroll down)"),
             (self.zoom_in_btn, "放大图片（滚轮向上）", "Zoom in (scroll up)"),
             (self.zoom_fit_btn, "适应画布 (100%)", "Fit canvas (100%)"),
@@ -756,6 +766,10 @@ class MainWindow(QMainWindow):
         self.task_action_btn.setMinimumHeight(34)
         self.task_action_btn.setEnabled(False)
         self.task_action_btn.clicked.connect(self._run_selected_task_action)
+        self.task_reannotate_btn = MotionButton("还原重标")
+        self.task_reannotate_btn.setMinimumHeight(34)
+        self.task_reannotate_btn.setEnabled(False)
+        self.task_reannotate_btn.clicked.connect(self._reannotate_selected_task)
         self.task_cancel_all_btn = MotionButton("取消全部")
         self.task_cancel_all_btn.setMinimumHeight(34)
         self.task_cancel_all_btn.setEnabled(False)
@@ -767,6 +781,7 @@ class MainWindow(QMainWindow):
         self.history_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.history_btn.clicked.connect(self._show_restore_dialog)
         task_actions.addWidget(self.task_action_btn, 1)
+        task_actions.addWidget(self.task_reannotate_btn)
         task_actions.addWidget(self.task_cancel_all_btn)
         task_actions.addWidget(self.history_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         task_layout.addLayout(task_actions)
@@ -1013,6 +1028,114 @@ class MainWindow(QMainWindow):
 
         root_layout.addWidget(self.bottom_bar)
 
+    def _setup_shortcuts(self) -> None:
+        def _bind(seq, handler):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(handler)
+            return sc
+
+        self._shortcuts = [
+            _bind("B", self._shortcut_box_mode),
+            _bind("P", self._shortcut_point_mode),
+            _bind("Ctrl+Z", self._shortcut_undo_point),
+            _bind("Space", self._shortcut_toggle_play),
+            _bind("Ctrl+O", self._shortcut_open_dir),
+            _bind("Ctrl+Return", self._shortcut_submit),
+            _bind("Ctrl+Enter", self._shortcut_submit),
+        ]
+
+    @staticmethod
+    def _can_fire_single_key_shortcut() -> bool:
+        if QApplication.activeModalWidget() is not None:
+            return False
+        focus = QApplication.focusWidget()
+        if isinstance(focus, (QLineEdit, QPlainTextEdit)) and not focus.isReadOnly():
+            return False
+        if isinstance(focus, (QSpinBox, QDoubleSpinBox, QComboBox)):
+            return False
+        return True
+
+    def _shortcut_box_mode(self) -> None:
+        if self._can_fire_single_key_shortcut() and self.tabs.currentIndex() == 0 and self.mode_box_btn.isEnabled():
+            self.mode_box_btn.click()
+
+    def _shortcut_point_mode(self) -> None:
+        if self._can_fire_single_key_shortcut() and self.tabs.currentIndex() == 0 and self.mode_point_btn.isEnabled():
+            self.mode_point_btn.click()
+
+    def _shortcut_undo_point(self) -> None:
+        if self._can_fire_single_key_shortcut() and self.tabs.currentIndex() == 0 and self.undo_pt_btn.isEnabled():
+            self._on_undo_point()
+
+    def _shortcut_toggle_play(self) -> None:
+        if (
+            self._can_fire_single_key_shortcut()
+            and self.tabs.currentIndex() == 2
+            and self.preview_360_widget.play_btn.isEnabled()
+        ):
+            self.preview_360_widget._toggle_play()
+
+    def _shortcut_open_dir(self) -> None:
+        if not self._closing_tasks and self.browse_btn.isEnabled():
+            self._choose_input_dir()
+
+    def _shortcut_submit(self) -> None:
+        if self.start_btn.isEnabled():
+            self._submit_task()
+
+    @staticmethod
+    def _extract_drop_folder(mime_data) -> Optional[str]:
+        if mime_data is None or not mime_data.hasUrls():
+            return None
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            local = Path(url.toLocalFile())
+            if local.is_dir():
+                return str(local)
+            if local.is_file() and local.suffix.lower() in SUPPORTED_EXTENSIONS:
+                return str(local.parent)
+        return None
+
+    def dragEnterEvent(self, event) -> None:
+        if not self._closing_tasks and self._extract_drop_folder(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if not self._closing_tasks and self._extract_drop_folder(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        if self._closing_tasks:
+            event.ignore()
+            return
+        folder = self._extract_drop_folder(event.mimeData())
+        if not folder:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self._open_input_dir(folder)
+
+    def _open_input_dir(self, folder: str) -> bool:
+        try:
+            canonical = str(Path(folder).resolve())
+            parent_dir = str(Path(canonical).parent)
+            if Path(parent_dir).is_dir():
+                self._last_browse_dir = parent_dir
+                self._settings.setValue("last_browse_dir", parent_dir)
+            self._load_sequence_preview(canonical)
+            self.input_dir_edit.setText(canonical)
+            self.tabs.setCurrentIndex(0)
+            return True
+        except Exception as exc:
+            QMessageBox.warning(self, "提示", f"加载图片目录失败：{exc}")
+            return False
+
     def _append_log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
         self._general_logs.append(f"[{ts}] {msg}")
@@ -1029,16 +1152,11 @@ class MainWindow(QMainWindow):
         self.prompt_canvas.set_mode(mode)
 
     def _choose_input_dir(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择 360° 产品图片序列目录")
+        start_dir = self._last_browse_dir if self._last_browse_dir and Path(self._last_browse_dir).is_dir() else ""
+        folder = QFileDialog.getExistingDirectory(self, "选择 360° 产品图片序列目录", start_dir)
         if not folder:
             return
-        try:
-            canonical = str(Path(folder).resolve())
-            self._load_sequence_preview(canonical)
-            self.input_dir_edit.setText(canonical)
-            self.tabs.setCurrentIndex(0)
-        except Exception as exc:
-            QMessageBox.warning(self, "提示", f"加载图片目录失败：{exc}")
+        self._open_input_dir(folder)
 
     def _choose_local_ckpt(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
@@ -1066,10 +1184,14 @@ class MainWindow(QMainWindow):
         can_submit = (not self._closing_tasks) and self._has_valid_foreground_prompt()
         self.start_btn.setEnabled(can_submit)
         if can_submit:
-            self.start_btn.setToolTip("")
+            self.start_btn.setToolTip(
+                "Add to queue (Ctrl+Enter)" if english else "添加到队列 (Ctrl+Enter)"
+            )
         elif not self._loaded_files or self._inspecting_task_id is not None:
             self.start_btn.setToolTip(
-                "Select a sequence folder first" if english else "请先选择图片序列目录"
+                "Select or drag a sequence folder first (Ctrl+O)"
+                if english
+                else "请先选择或拖入图片序列目录 (Ctrl+O)"
             )
         else:
             self.start_btn.setToolTip(
@@ -1583,6 +1705,17 @@ class MainWindow(QMainWindow):
         task = self._selected_task()
         english = self._applied_language == "en"
         btn = self.task_action_btn
+        if hasattr(self, "task_reannotate_btn"):
+            self.task_reannotate_btn.setText("Re-annotate" if english else "还原重标")
+            self.task_reannotate_btn.setToolTip(
+                "Restore originals and reload previous keyframes for refinement"
+                if english
+                else "还原原图、清理旧备份并带回上次关键帧标注，微调后可直接重跑"
+            )
+            can_reannotate = bool(
+                task is not None and not self._closing_tasks and self._manager.can_restore(task.id)
+            )
+            self.task_reannotate_btn.setEnabled(can_reannotate)
         if not task:
             btn.setText("Confirm" if english else "确认")
             btn.setToolTip("")
@@ -1619,6 +1752,52 @@ class MainWindow(QMainWindow):
             btn.setToolTip("")
             btn.setEnabled(False)
             self._set_task_action_style("")
+
+    def _reannotate_selected_task(self):
+        task = self._selected_task()
+        if not task or self._closing_tasks or not self._manager.can_restore(task.id):
+            return
+        english = self._applied_language == "en"
+        if self._loaded_files and self._inspecting_task_id is None and self._keyframe_prompts:
+            answer = QMessageBox.question(
+                self,
+                "Restore & Re-annotate" if english else "还原重标",
+                (
+                    "Current workspace has uncommitted annotations. Restoring this task will replace the workspace. Continue?"
+                    if english
+                    else "当前标注区有未提交的关键帧标注，还原重标将覆盖当前工作区，是否继续？"
+                ),
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        target_frame = None
+        if self._viewed_task_id == task.id:
+            if self.tabs.currentIndex() == 2:
+                target_frame = self.preview_360_widget.canvas._current_idx
+            elif self.tabs.currentIndex() == 1:
+                target_frame = self.compare_widget.frame_dial.currentIndex()
+
+        saved_prompts = {
+            idx: kp.clone()
+            for idx, kp in task.config.keyframe_prompts.items()
+            if not kp.is_empty()
+        }
+        self._reannotate_pending[task.id] = (task.directory, saved_prompts, target_frame)
+        self._clear_restoring_preview(task.id)
+        try:
+            try:
+                self._manager.restore(task.id, remove_backup=True)
+            except TypeError:
+                self._manager.restore(task.id)
+        except Exception as exc:
+            self._reannotate_pending.pop(task.id, None)
+            QMessageBox.warning(
+                self,
+                "Notice" if english else "提示",
+                (f"Unable to restore originals: {exc}" if english else f"无法还原原图：{exc}"),
+            )
+        self._refresh_task_action_button()
 
     def _run_selected_task_action(self):
         task = self._selected_task()
@@ -1773,10 +1952,53 @@ class MainWindow(QMainWindow):
             self._viewed_task_id = None
 
     def _restore_finished(self, task_id, error):
+        pending = self._reannotate_pending.pop(task_id, None)
         task = self._manager.tasks.get(task_id)
         if not task or self._closing_tasks:
             return
         if error:
+            if pending is not None:
+                english = self._applied_language == "en"
+                QMessageBox.warning(
+                    self,
+                    "Restore Failed" if english else "还原失败",
+                    f"Failed to restore originals: {error}" if english else f"还原原图失败：{error}",
+                )
+            return
+        if pending is not None:
+            target_dir, saved_prompts, target_frame = pending
+            try:
+                canonical = str(Path(target_dir).resolve())
+                self._load_sequence_preview(canonical)
+                self.input_dir_edit.setText(canonical)
+                self._keyframe_prompts = {
+                    idx: kp.clone()
+                    for idx, kp in saved_prompts.items()
+                    if 0 <= idx < len(self._image_paths) and not kp.is_empty()
+                }
+                self.frame_dial.set_marks(self._keyframe_prompts.keys())
+                if target_frame is not None and 0 <= target_frame < len(self._image_paths):
+                    start_idx = target_frame
+                elif self._keyframe_prompts:
+                    start_idx = min(self._keyframe_prompts)
+                else:
+                    start_idx = 0
+                if start_idx != self.frame_dial.currentIndex():
+                    self.frame_dial.setCurrentIndex(start_idx)
+                else:
+                    self.prompt_canvas.set_prompt(
+                        self._keyframe_prompts.get(start_idx, KeyframePrompt()),
+                        emit_signal=False,
+                    )
+                    self.prompt_loader.request(start_idx)
+                self._refresh_summary_label()
+                self.tabs.setCurrentIndex(0)
+                self._append_log(f"已还原原图并恢复上次关键帧标注: {canonical}")
+            except Exception as exc:
+                self._loaded_files = ()
+                QMessageBox.warning(self, "原图已还原，请重新加载目录", str(exc))
+            if task_id in self._task_rows:
+                self._manager.remove(task_id)
             return
         current = self.input_dir_edit.text().strip()
         if current and Path(current) == Path(task.directory):

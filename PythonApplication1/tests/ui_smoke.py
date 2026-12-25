@@ -296,5 +296,55 @@ with tempfile.TemporaryDirectory() as tmp:
     w._manager.queue_changed.emit(); app.processEvents()
     assert tid_a not in w._task_rows and tid_a not in w._auto_remove_on_finish
 
+    # Drag-and-drop folder / image import + last_browse_dir persistence + keyboard shortcuts.
+    from PySide6.QtCore import QMimeData, QUrl
+    mime_dir = QMimeData()
+    mime_dir.setUrls([QUrl.fromLocalFile(str(folder))])
+    assert w._extract_drop_folder(mime_dir) == str(folder)
+    mime_img = QMimeData()
+    mime_img.setUrls([QUrl.fromLocalFile(str(folder / "0.png"))])
+    assert w._extract_drop_folder(mime_img) == str(folder)
+    assert w._open_input_dir(str(folder))
+    assert w._settings.value("last_browse_dir") == str(folder.resolve().parent)
+    w._shortcut_point_mode(); assert w.prompt_canvas._mode == "point"
+    w._shortcut_box_mode(); assert w.prompt_canvas._mode == "box"
+    w.prompt_canvas.set_prompt(KeyframePrompt(points=[(12.0, 14.0), (22.0, 24.0)], labels=[1, 0], box=(4.0, 4.0, 60.0, 50.0)))
+    w._shortcut_undo_point(); assert len(w.prompt_canvas.points) == 1
+    w.frame_dial.setCurrentIndex(1)
+    w.prompt_canvas.set_prompt(KeyframePrompt(points=[(30.0, 28.0)], labels=[1]))
+    w._shortcut_submit(); app.processEvents()
+    tid_re = w._selected_task_id()
+    assert tid_re is not None and not w._loaded_files
+
+    # Restore & Re-annotate: restores originals, brings back ALL saved keyframe boxes/points,
+    # jumps to the inspected frame in Tab 0, enables submit, and removes the old task from queue.
+    tr = w._manager.tasks[tid_re]
+    tr.status = "completed"; tr.progress = 100
+    tr.backup_dir = str(backup_dir); tr.processed_paths = [str(folder/f"{i}.png") for i in range(2)]
+    restored_flags = []
+    w._manager.can_restore = lambda task_id: task_id == tid_re and w._manager.tasks[task_id].status == "completed"
+    def _fake_restore(task_id, *, remove_backup=False):
+        restored_flags.append((task_id, remove_backup))
+        w._manager.tasks[task_id].status = "restored"
+        w._manager.restore_finished.emit(task_id, "")
+    w._manager.restore = _fake_restore
+    w._manager.task_changed.emit(tid_re); app.processEvents()
+    assert w.tabs.currentIndex() == 2 and w._viewed_task_id == tid_re
+    assert w.task_reannotate_btn.isEnabled()
+    # Space shortcut toggles 360 auto-play on Tab 2
+    assert not w.preview_360_widget._playing
+    w._shortcut_toggle_play(); assert w.preview_360_widget._playing
+    w._shortcut_toggle_play(); assert not w.preview_360_widget._playing
+    # Inspect frame 1 in 360 preview, then click Restore & Re-annotate
+    w.preview_360_widget.canvas.set_frame_index(1); app.processEvents()
+    w.task_reannotate_btn.click(); app.processEvents()
+    assert restored_flags == [(tid_re, True)]
+    assert tid_re not in w._task_rows
+    assert w.tabs.currentIndex() == 0
+    assert w.frame_dial.currentIndex() == 1
+    assert set(w._keyframe_prompts.keys()) == {0, 1}
+    assert w._keyframe_prompts[0].box == (4.0, 4.0, 60.0, 50.0)
+    assert len(w.prompt_canvas.points) == 1 and w.start_btn.isEnabled()
+
     w.close()
-    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, task-click, pipeline-queue, icons, Product-template, and footer tests passed.")
+    print("All Qt layout, actions, localization, themes, motion, submit-clear, auto-preview, task-click, pipeline-queue, icons, Product-template, drag-drop, shortcuts, re-annotate, and footer tests passed.")
