@@ -1,4 +1,4 @@
-"""Manual backup folder restore dialog (no SQLite database required)."""
+"""Manual .prb and legacy backup folder restore dialog (no SQLite database required)."""
 from datetime import datetime
 from pathlib import Path
 
@@ -9,12 +9,13 @@ from PySide6.QtWidgets import (
 )
 
 from config import SUPPORTED_EXTENSIONS
+from core.prb_backup import is_prb_file, read_prb_manifest
 from core.restore import list_backup_folders, restore_from_backup_folder
 from ui.effects import MotionButton
 
 
 class RestoreDialog(QDialog):
-    """Pick a backup folder on disk and restore its original images to the target directory."""
+    """Pick a .prb backup archive (or legacy backup folder) and restore original images."""
 
     restored = Signal(str)  # emits restored target directory
 
@@ -23,7 +24,7 @@ class RestoreDialog(QDialog):
         self.en = english
         self._active_dirs = {Path(p).resolve() for p in active_dirs}
         self.setWindowTitle(self.t("还原原图备份", "Restore Original Backup"))
-        self.resize(620, 420)
+        self.resize(640, 430)
         self._target_dir = ""
         self._selected_backup = None
 
@@ -43,8 +44,8 @@ class RestoreDialog(QDialog):
         layout.addLayout(target_row)
 
         hint = QLabel(self.t(
-            "从下方选择备份子目录，或点击“选择其他备份…”手动指定备份文件夹（还原校验成功后将自动删除该备份目录）。",
-            "Choose a backup subfolder below, or browse any backup folder (removed automatically after verified restore).",
+            "从下方选择 .prb 专有备份文件或历史备份子目录，也可点击“选择 .prb 备份…”手动指定（.prb 还原后自动保留并在重跑时复用，不重复生成新备份）。",
+            "Choose a .prb backup archive or legacy backup subfolder below, or browse a .prb file (.prb backups are kept and automatically reused on rerun).",
         ))
         hint.setObjectName("mutedText")
         hint.setWordWrap(True)
@@ -61,7 +62,7 @@ class RestoreDialog(QDialog):
         layout.addWidget(self.status_label)
 
         actions = QHBoxLayout()
-        self.browse_backup_btn = MotionButton(self.t("选择其他备份…", "Browse Backup…"))
+        self.browse_backup_btn = MotionButton(self.t("选择 .prb 备份…", "Browse .prb…"))
         self.browse_backup_btn.clicked.connect(self._browse_backup)
         self.restore_btn = MotionButton(self.t("还原原图", "Restore Originals"))
         self.restore_btn.setObjectName("primaryBtn")
@@ -91,10 +92,11 @@ class RestoreDialog(QDialog):
         backups = list_backup_folders(self._target_dir, SUPPORTED_EXTENSIONS)
         for path, count, mtime in backups:
             stamp = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+            badge = "[PRB]" if is_prb_file(path) else self.t("[旧目录]", "[Folder]")
             text = (
-                f"{path.name}   ·   {count} images   ·   {stamp}"
+                f"{badge} {path.name}   ·   {count} images   ·   {stamp}"
                 if self.en
-                else f"{path.name}   ·   {count} 张图片   ·   {stamp}"
+                else f"{badge} {path.name}   ·   {count} 张图片   ·   {stamp}"
             )
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, (path, count))
@@ -113,35 +115,35 @@ class RestoreDialog(QDialog):
 
     def _browse_backup(self) -> None:
         start = self._target_dir or ""
-        folder = QFileDialog.getExistingDirectory(
-            self, self.t("选择原图备份目录", "Select Backup Folder"), start
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            self.t("选择 Photo Robot Backup (.prb) 文件", "Select Photo Robot Backup (.prb)"),
+            start,
+            "Photo Robot Backup (*.prb)",
         )
-        if not folder:
+        if not file_path:
             return
-        backup = Path(folder).resolve()
-        images = [
-            p for p in backup.iterdir()
-            if p.is_file() and not p.is_symlink() and p.suffix.lower() in SUPPORTED_EXTENSIONS
-        ]
-        if not images:
+        backup = Path(file_path).resolve()
+        try:
+            manifest = read_prb_manifest(backup)
+            count = len(manifest["files_by_name"])
+        except Exception as exc:
             QMessageBox.warning(
                 self,
-                self.t("未找到图片", "No Images Found"),
-                self.t("所选目录中没有支持的图片文件。", "No supported images were found in that folder."),
+                self.t("无效的 .prb 文件", "Invalid .prb File"),
+                str(exc),
             )
             return
         target = Path(self._target_dir) if self._target_dir else backup.parent
-        if backup == target:
-            target = backup.parent
         self._target_dir = str(target.resolve())
         self.target_edit.setText(self._target_dir)
-        self._selected_backup = (backup, len(images))
+        self._selected_backup = (backup, count)
         self.list_widget.clearSelection()
         self.restore_btn.setEnabled(True)
         self.status_label.setText(
-            f"Backup: {backup.name} ({len(images)} images) → {self._target_dir}"
+            f"Backup: {backup.name} ({count} images) → {self._target_dir}"
             if self.en
-            else f"已选备份：{backup.name}（{len(images)} 张图片）→ 还原至 {self._target_dir}"
+            else f"已选备份：{backup.name}（{count} 张图片）→ 还原至 {self._target_dir}"
         )
 
     def _on_selection_changed(self, current, _previous) -> None:
@@ -153,13 +155,13 @@ class RestoreDialog(QDialog):
 
     def _update_status(self) -> None:
         if not self._target_dir:
-            self.status_label.setText(self.t("请先选择产品目录或备份目录。", "Choose a product or backup folder first."))
+            self.status_label.setText(self.t("请先选择产品目录或 .prb 备份文件。", "Choose a product folder or .prb backup file first."))
             self.restore_btn.setEnabled(False)
             return
         if not self._selected_backup:
             self.status_label.setText(self.t(
-                "未在当前目录检测到备份子目录，可点击“选择其他备份…”手动选择。",
-                "No backup subfolders found here. Use 'Browse Backup…' to pick one.",
+                "未在当前目录检测到 .prb 备份或备份子目录，可点击“选择 .prb 备份…”手动选择。",
+                "No .prb backups or backup subfolders found here. Use 'Browse .prb…' to pick one.",
             ))
             self.restore_btn.setEnabled(False)
             return
@@ -182,12 +184,23 @@ class RestoreDialog(QDialog):
             )
             return
         backup, count = self._selected_backup
+        prb_mode = is_prb_file(backup)
+        note_zh = (
+            "还原完成后将保留该 .prb 备份文件，下次重新处理该目录时自动复用，不会重复备份。"
+            if prb_mode
+            else "还原校验成功后将自动删除该旧版备份目录。"
+        )
+        note_en = (
+            "The .prb backup file will be kept and automatically reused when reprocessing this folder."
+            if prb_mode
+            else "The legacy backup folder will be removed after verified restore."
+        )
         answer = QMessageBox.question(
             self,
             self.t("确认还原原图", "Confirm Restore"),
             self.t(
-                f"确定用备份“{backup.name}”中的 {count} 张原图覆盖还原到：\n{self._target_dir}\n\n还原校验成功后将自动删除该备份目录。",
-                f"Restore {count} images from '{backup.name}' into:\n{self._target_dir}\n\nThe backup folder will be removed after verified restore.",
+                f"确定用备份“{backup.name}”中的 {count} 张原图覆盖还原到：\n{self._target_dir}\n\n{note_zh}",
+                f"Restore {count} images from '{backup.name}' into:\n{self._target_dir}\n\n{note_en}",
             ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -203,17 +216,19 @@ class RestoreDialog(QDialog):
                 str(exc),
             )
             return
+        if prb_mode:
+            done_zh = f"已成功还原 {len(restored)} 张原图，并保留 {backup.name}（下次重跑自动复用）。"
+            done_en = f"Restored {len(restored)} original images and kept {backup.name} for automatic reuse."
+        elif not backup.exists():
+            done_zh = f"已成功还原 {len(restored)} 张原图，并已删除对应备份目录。"
+            done_en = f"Restored {len(restored)} original images and removed the backup folder."
+        else:
+            done_zh = f"已成功还原 {len(restored)} 张原图（备份目录含其他文件，已保留）。"
+            done_en = f"Restored {len(restored)} original images (backup folder kept because it contains other files)."
         QMessageBox.information(
             self,
             self.t("还原完成", "Restore Complete"),
-            self.t(
-                f"已成功还原 {len(restored)} 张原图，并已删除对应备份目录。"
-                if not backup.exists()
-                else f"已成功还原 {len(restored)} 张原图（备份目录含其他文件，已保留）。",
-                f"Restored {len(restored)} original images and removed the backup folder."
-                if not backup.exists()
-                else f"Restored {len(restored)} original images (backup folder kept because it contains other files).",
-            ),
+            self.t(done_zh, done_en),
         )
         self.restored.emit(self._target_dir)
         self.accept()

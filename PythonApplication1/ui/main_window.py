@@ -1708,9 +1708,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, "task_reannotate_btn"):
             self.task_reannotate_btn.setText("Re-annotate" if english else "还原重标")
             self.task_reannotate_btn.setToolTip(
-                "Restore originals and reload previous keyframes for refinement"
+                "Restore originals and reload previous keyframes (.prb backup is kept and reused automatically)"
                 if english
-                else "还原原图、清理旧备份并带回上次关键帧标注，微调后可直接重跑"
+                else "还原原图并带回上次关键帧标注（.prb 备份自动保留并在重跑时复用）"
             )
             can_reannotate = bool(
                 task is not None and not self._closing_tasks and self._manager.can_restore(task.id)
@@ -1754,6 +1754,8 @@ class MainWindow(QMainWindow):
             self._set_task_action_style("")
 
     def _reannotate_selected_task(self):
+        from core.prb_backup import is_prb_file
+
         task = self._selected_task()
         if not task or self._closing_tasks or not self._manager.can_restore(task.id):
             return
@@ -1785,9 +1787,10 @@ class MainWindow(QMainWindow):
         }
         self._reannotate_pending[task.id] = (task.directory, saved_prompts, target_frame)
         self._clear_restoring_preview(task.id)
+        keep_prb = bool(task.backup_dir) and is_prb_file(Path(task.backup_dir))
         try:
             try:
-                self._manager.restore(task.id, remove_backup=True)
+                self._manager.restore(task.id, remove_backup=not keep_prb)
             except TypeError:
                 self._manager.restore(task.id)
         except Exception as exc:

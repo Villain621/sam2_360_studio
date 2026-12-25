@@ -1,9 +1,12 @@
 """On-demand preview decoding. Only the GUI thread creates QPixmaps."""
 from collections import OrderedDict
+import io
 
 from PIL import Image, ImageOps
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
+
+from core.prb_backup import PrbImageRef, read_prb_image_bytes
 
 
 def _extract_orig_size(image: QImage):
@@ -15,7 +18,12 @@ def _extract_orig_size(image: QImage):
 
 
 def decode_preview(path, limit):
-    with Image.open(path) as source:
+    source_input = (
+        io.BytesIO(read_prb_image_bytes(path.prb_path, path.filename))
+        if isinstance(path, PrbImageRef)
+        else path
+    )
+    with Image.open(source_input) as source:
         orig_w, orig_h = source.size
         try:
             orientation = source.getexif().get(274)

@@ -111,7 +111,8 @@ class SettingsDialog(QDialog):
             prefix = "Example: " if self.english else "示例："
 
         try:
-            name = backup_name(self.backup_dir or "ITEM-10001/spin", self.backup_edit.text())
+            from core.prb_backup import prb_filename
+            name = prb_filename(backup_name(self.backup_dir or "ITEM-10001/spin", self.backup_edit.text()))
             self.backup_preview.setText(prefix + name)
             backup_valid = True
         except ValueError as exc:
@@ -140,13 +141,13 @@ class SettingsDialog(QDialog):
         english = language == "en"
         self.english = english
         self.general_layout.labelForField(self.backup_edit).setText(
-            "Backup name template:" if english else "备份命名模板:"
+            "Backup name template (.prb):" if english else "备份命名模板 (.prb):"
         )
         self.backup_hint.setText(
-            "{folder} folder · {parent} parent · {date} YYYYMMDD · {time} HHMMSS (at backup). "
-            "Duplicates get _2, _3, …" if english else
-            "{folder} 当前目录 · {parent} 上级目录 · {date} 日期 · {time} 时间（以备份时为准）。"
-            "重名自动追加 _2、_3 等序号。"
+            "Saved as a single .prb archive and reused automatically when originals match. "
+            "{folder} folder · {parent} parent · {date} YYYYMMDD · {time} HHMMSS." if english else
+            "保存为单个 .prb 备份文件；若目录中已有相同原图的 .prb 会自动复用，不重复备份。"
+            "{folder} 当前目录 · {parent} 上级目录 · {date} 日期 · {time} 时间。"
         )
         self.general_layout.labelForField(self.product_name_edit).setText(
             "Product display template:" if english else "Product 显示模板:"

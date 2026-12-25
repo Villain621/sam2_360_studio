@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import List
 import numpy as np
 from PIL import Image, ImageOps
+from core.prb_backup import create_prb_backup, find_matching_prb
 from core.restore import digest
 from config import DEFAULT_BACKUP_TEMPLATE, SUPPORTED_EXTENSIONS
 
@@ -16,7 +17,7 @@ def natural_sort_key(path: Path):
    return [int(p) if p.isdigit() else p.lower() for p in parts]
 
 def scan_image_sequence(folder: str) -> List[Path]:
-   """扫描目录下的顶层图片文件并按自然顺序返回（自动忽略备份子目录）。"""
+   """扫描目录下的顶层图片文件并按自然顺序返回（自动忽略备份子目录与 .prb 文件）。"""
    root = Path(folder)
    if not root.is_dir():
        return []
@@ -65,6 +66,31 @@ def create_timestamp_backup(input_dir: str, image_paths: List[Path],
     for src in image_paths:
         shutil.copy2(src, backup_dir / src.name)
     return backup_dir
+
+
+def ensure_prb_backup(
+    input_dir: str,
+    image_paths: List[Path],
+    template: str = DEFAULT_BACKUP_TEMPLATE,
+    is_cancelled_cb=None,
+):
+    """
+    自动检测目录内是否已有与当前原图完全一致的 .prb 备份；
+    若存在且 SHA256 校验通过则直接复用（不重复备份），否则原子创建新的 .prb 备份。
+    返回 (prb_path, originals_sha256_dict, reused_bool) 或在取消时返回 None。
+    """
+    matched = find_matching_prb(input_dir, image_paths, is_cancelled_cb=is_cancelled_cb)
+    if is_cancelled_cb and is_cancelled_cb():
+        return None
+    if matched is not None:
+        prb_path, originals = matched
+        return prb_path, originals, True
+    base = backup_name(input_dir, template)
+    created = create_prb_backup(input_dir, image_paths, base, is_cancelled_cb=is_cancelled_cb)
+    if created is None:
+        return None
+    prb_path, originals = created
+    return prb_path, originals, False
 
 
 def load_image_rgb(path: Path) -> np.ndarray:

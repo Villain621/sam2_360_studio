@@ -141,13 +141,18 @@ class CompareSliderWidget(QWidget):
        super().hideEvent(event)
 
    def load_results(self, backup_dir: str, processed_paths: List[str]) -> None:
+       from core.prb_backup import PrbImageRef, is_prb_file
+
        self._backup_dir = Path(backup_dir)
        self._processed_paths = [Path(p) for p in processed_paths]
        self.frame_dial.reset(self._processed_paths)
        self.canvas.message = ""
        self.canvas.setToolTip("")
        self.canvas.set_images(None, None)
-       pairs = [(self._backup_dir / p.name, p) for p in self._processed_paths]
+       if backup_dir and is_prb_file(self._backup_dir):
+           pairs = [(PrbImageRef(self._backup_dir, p.name), p) for p in self._processed_paths]
+       else:
+           pairs = [(self._backup_dir / p.name, p) for p in self._processed_paths]
        self.loader.reset(pairs, 2048)
 
    def _load_selected_pair(self, idx: int) -> None:

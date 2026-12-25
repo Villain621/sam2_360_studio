@@ -11,7 +11,7 @@ from PySide6.QtCore import QThread, Signal
 
 from config import ProcessConfig
 from core.file_manager import (
-    create_timestamp_backup,
+    ensure_prb_backup,
     load_image_rgb,
     save_image_rgb,
     scan_image_sequence,
@@ -22,7 +22,7 @@ from core.image_processor import (
     compute_global_crop_transform,
     refine_mask_binary,
 )
-from core.restore import Replacement, digest
+from core.restore import Replacement
 from core.sam2_tracker import PreparedStream, SAM2SequenceTracker
 from core.task_scheduler import VRAMProfile, validate_sequence
 from core.vitmatte_refiner import ViTMatteRefiner
@@ -49,7 +49,7 @@ def prepare_task_sequence(
     backup_created_cb: Optional[Callable[[Path], None]] = None,
 ) -> Optional[PreparedTask]:
     """
-    Stage 1 (CPU/IO): 校验序列快照、创建原图无损备份、计算原图校验摘要并构建环形 JPEG 推理帧流。
+    Stage 1 (CPU/IO): 校验序列快照、自动检测或创建 .prb 无损备份并构建环形 JPEG 推理帧流。
     """
     if is_cancelled_cb():
         return None
@@ -65,17 +65,22 @@ def prepare_task_sequence(
         raise RuntimeError("选定目录中未找到支持的图片文件。")
 
     log_cb(f"共扫描到 {total} 张序列图片，开始准备任务数据...")
-    progress_cb(3, "正在无损备份原图...")
-    backup_dir = create_timestamp_backup(config.input_dir, image_paths, config.backup_template)
+    progress_cb(3, "正在检测/创建 .prb 原图备份...")
+    backup_result = ensure_prb_backup(
+        config.input_dir,
+        image_paths,
+        config.backup_template,
+        is_cancelled_cb=is_cancelled_cb,
+    )
+    if backup_result is None or is_cancelled_cb():
+        return None
+    backup_dir, originals, reused = backup_result
     if backup_created_cb is not None:
         backup_created_cb(backup_dir)
-
-    originals: Dict[str, Any] = {}
-    for path in image_paths:
-        if is_cancelled_cb():
-            return None
-        originals[path.name] = digest(backup_dir / path.name)
-    log_cb(f"原图已无损备份至: {backup_dir}")
+    if reused:
+        log_cb(f"检测到已有原图备份 {backup_dir.name}（SHA256 校验一致），自动复用，无需重复备份。")
+    else:
+        log_cb(f"原图已无损打包备份至: {backup_dir}")
 
     if is_cancelled_cb():
         return None

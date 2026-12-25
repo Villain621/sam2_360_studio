@@ -6,6 +6,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.prb_backup import is_prb_file, list_prb_backups, restore_from_prb
+
 
 def digest(path):
     value = hashlib.sha256()
@@ -30,6 +32,12 @@ def _verify(path, expected):
 
 def restore_images(directory, backup_dir, replacements, *, remove_backup=False):
     root, backup = Path(directory), Path(backup_dir)
+    if is_prb_file(backup):
+        if (not replacements or not root.is_absolute() or root.resolve() != root
+                or backup.parent != root or backup.resolve() != backup):
+            raise ValueError("备份文件无效或没有可还原的图片")
+        restore_from_prb(backup, root, replacements=replacements, remove_backup=remove_backup)
+        return
     if (not replacements or not root.is_absolute() or root.resolve() != root
             or backup.parent != root or backup.resolve() != backup or not backup.is_dir()):
         raise ValueError("备份目录无效或没有可还原的图片")
@@ -87,11 +95,11 @@ def restore_images(directory, backup_dir, replacements, *, remove_backup=False):
 
 
 def list_backup_folders(directory, extensions):
-    """Return immediate subdirectories containing at least one supported image, newest first."""
+    """Return top-level .prb archives and legacy backup subfolders, newest first."""
     root = Path(directory)
     if not root.is_dir():
         return []
-    found = []
+    found = [(mtime, path, count) for path, count, mtime in list_prb_backups(directory)]
     for child in root.iterdir():
         if not child.is_dir() or child.is_symlink():
             continue
@@ -102,9 +110,18 @@ def list_backup_folders(directory, extensions):
     return [(path, count, mtime) for mtime, path, count in found]
 
 
-def restore_from_backup_folder(backup_dir, extensions, target_dir=None, remove_backup=True):
-    """Restore original images from a backup folder, then remove the backup after verification."""
+def restore_from_backup_folder(backup_dir, extensions, target_dir=None, remove_backup=None):
+    """
+    Restore original images from a .prb archive or legacy backup folder.
+    .prb archives are kept by default (so re-processing reuses them without duplicating backups);
+    legacy backup folders are removed by default after verified restore.
+    """
     backup = Path(backup_dir).resolve()
+    if is_prb_file(backup):
+        target = Path(target_dir).resolve() if target_dir else backup.parent
+        keep_or_remove = False if remove_backup is None else bool(remove_backup)
+        return restore_from_prb(backup, target, remove_backup=keep_or_remove)
+    should_remove = True if remove_backup is None else bool(remove_backup)
     target = Path(target_dir).resolve() if target_dir else backup.parent
     if not backup.is_dir() or not target.is_dir() or backup == target:
         raise ValueError("备份目录或目标目录无效")
@@ -157,7 +174,7 @@ def restore_from_backup_folder(backup_dir, extensions, target_dir=None, remove_b
             if keep:
                 raise RuntimeError(f"回滚未完成，请检查原图备份和暂存目录 {work}") from exc
             raise
-        if remove_backup:
+        if should_remove:
             # Remove the backup folder only after every restored file is verified.
             entries = list(backup.iterdir())
             restored_names = {src.name for src in sources}
